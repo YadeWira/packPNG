@@ -79,7 +79,41 @@ MINGW_DEPS    ?= vendor/mingw-deps
 MINGW_KANZI   ?= $(KANZI_DIR)/build_win/libkanzi.a
 WIN_FULL_TARGET = packPNG-windows-x86_64-full.exe
 
-.PHONY: all minimal ldf zstd fl2 kanzi kanzi-pjg static tncp lib lib-win preflate-libs clean asan win win-full
+# win7compat — makes the Windows binaries start on Windows 7 (preflate-rs's
+# Rust std hard-imports a few Windows 8+-only functions otherwise; see
+# vendor/win7compat/BUILD.md for how the 4 missing imports were found).
+# Linked into every Windows target (win-full, lib-win, and their i686
+# counterparts) — resolves the symbols locally so the PE import table never
+# references the missing DLL exports at all.
+WIN7COMPAT_DIR ?= vendor/win7compat
+WIN7COMPAT_SRC  = $(WIN7COMPAT_DIR)/synch_shim.c
+
+# ── Windows x86 (32-bit) cross-compile (i686-w64-mingw32) ─────────────────
+# Same idea as win-full/lib-win, targeting i686 instead of x86_64 — for
+# Windows 7 x86 (and any 32-bit Windows). Deps built once with:
+#   - zstd + liblzma: same recipe as MINGW_DEPS but CC/AR = i686-w64-mingw32-*
+#       (copied into vendor/mingw-deps-x86/{lib,include})
+#   - kanzi: `make -C vendor/kanzi-cpp/src CXX=i686-w64-mingw32-g++
+#       CC=i686-w64-mingw32-gcc AR=i686-w64-mingw32-ar
+#       KANZI_ARCH_FLAGS="-march=i686 -msse2 -mfpmath=sse" lib` (NOT
+#       -march=native — this is the one dep whose upstream Makefile bakes
+#       the arch flag unconditionally; native would encode the BUILD HOST's
+#       CPU features (e.g. AVX2) into a binary meant for old 32-bit Windows
+#       hardware, exactly the audience asking for Win7 x86 in the first
+#       place. See the KANZI_ARCH_FLAGS comment in that Makefile.)
+#   - preflate-rs: `cargo build --release --target i686-pc-windows-gnu
+#       -p preflate_rs_0_7` (needs `rustup target add i686-pc-windows-gnu`;
+#       CARGO_TARGET_I686_PC_WINDOWS_GNU_LINKER=i686-w64-mingw32-gcc if cargo
+#       doesn't find it automatically) → vendor/preflate-rs/lib/win-x86/.
+#   - zlib: from apt (libz-mingw-w64-dev already provides the i686 sysroot's
+#       libz.a — no separate vendoring needed, -lz resolves automatically).
+I686_CXX          ?= i686-w64-mingw32-g++
+MINGW_DEPS_X86    ?= vendor/mingw-deps-x86
+I686_KANZI        ?= $(KANZI_DIR)/build_win_x86/libkanzi.a
+PREFLATE_LIB_WIN_X86 = $(PREFLATE_DIR)/lib/win-x86/libpreflate_rs_0_7.a
+WIN_X86_TARGET    = packPNG-windows-x86-full.exe
+
+.PHONY: all minimal ldf zstd fl2 kanzi kanzi-pjg static tncp lib lib-win lib-win-x86 preflate-libs clean asan win win-full win-x86
 
 # Default build: the self-contained / dependency-free binaries.
 #   - Linux:   fully static (no shared libs)        → packPNG
@@ -149,20 +183,47 @@ lib: $(SRC) packpng.h
 	@echo "built libpackpng.a + libpackpng.so + packpng.h"
 
 # libpackPNG for Windows (mingw): static .a + DLL (+ import lib via packpng.def).
+# The .a also bundles the win7compat shim so any consumer gets Windows 7
+# compatibility "for free" — it's inert (never referenced) on Windows 8+.
 lib-win: $(SRC) packpng.h packpng.def
 	$(MINGW_CXX) $(MINGW_FLAGS) -DBUILD_LIB -I$(PJG_DIR) -c $(PJG_DIR)/packjpg.cpp -o packjpg_win.o
 	$(MINGW_CXX) $(MINGW_FLAGS) -c $(PJG_DIR)/aricoder.cpp -o aricoder_win.o
 	$(MINGW_CXX) $(MINGW_FLAGS) -c $(PJG_DIR)/bitops.cpp   -o bitops_win.o
+	$(MINGW_CXX) $(MINGW_FLAGS) -c $(WIN7COMPAT_SRC) -o win7compat_win.o
 	$(MINGW_CXX) $(MINGW_FLAGS) -DBUILD_LIB -DLZMA_API_STATIC -DUSE_KANZI -DUSE_ZSTD -DUSE_PACKJPG -DUSE_PREFLATE \
 	    -I$(PJG_DIR) $(INC_KANZI) -I$(MINGW_DEPS)/include -c $(SRC) -o packpng_win.o
 	rm -f libpackpng-win.a
-	printf 'create libpackpng-win.a\naddmod packpng_win.o packjpg_win.o aricoder_win.o bitops_win.o\naddlib $(MINGW_KANZI)\naddlib $(PREFLATE_LIB_WIN)\nsave\nend\n' | x86_64-w64-mingw32-ar -M
+	printf 'create libpackpng-win.a\naddmod packpng_win.o packjpg_win.o aricoder_win.o bitops_win.o win7compat_win.o\naddlib $(MINGW_KANZI)\naddlib $(PREFLATE_LIB_WIN)\nsave\nend\n' | x86_64-w64-mingw32-ar -M
 	$(MINGW_CXX) -shared -static -static-libgcc -static-libstdc++ -o packpng.dll \
-	    packpng_win.o packjpg_win.o aricoder_win.o bitops_win.o \
+	    packpng_win.o packjpg_win.o aricoder_win.o bitops_win.o win7compat_win.o \
 	    $(MINGW_KANZI) $(PREFLATE_LIB_WIN) -L$(MINGW_DEPS)/lib -lzstd -llzma -lz \
 	    -lws2_32 -luserenv -lbcrypt -lntdll -Wl,--out-implib,libpackpng.dll.a packpng.def
 	-x86_64-w64-mingw32-strip packpng.dll
 	@echo "built libpackpng-win.a + packpng.dll + libpackpng.dll.a + packpng.h"
+
+# Same as lib-win, targeting 32-bit Windows (i686). Reuses packpng.def
+# unchanged — same C API, only the target architecture differs.
+# --allow-multiple-definition: preflate-rs's i686 import stubs for the
+# win7compat-shimmed symbols define the SAME plain names we do (that's the
+# whole point — see win7compat/synch_shim.c) which ld otherwise treats as a
+# hard error. win7compat_win_x86.o is listed before the preflate .a below,
+# so ours wins. Only needed on i686 — x86_64 doesn't hit this.
+lib-win-x86: $(SRC) packpng.h packpng.def
+	$(I686_CXX) $(MINGW_FLAGS) -DBUILD_LIB -I$(PJG_DIR) -c $(PJG_DIR)/packjpg.cpp -o packjpg_win_x86.o
+	$(I686_CXX) $(MINGW_FLAGS) -c $(PJG_DIR)/aricoder.cpp -o aricoder_win_x86.o
+	$(I686_CXX) $(MINGW_FLAGS) -c $(PJG_DIR)/bitops.cpp   -o bitops_win_x86.o
+	$(I686_CXX) $(MINGW_FLAGS) -c $(WIN7COMPAT_SRC) -o win7compat_win_x86.o
+	$(I686_CXX) $(MINGW_FLAGS) -DBUILD_LIB -DLZMA_API_STATIC -DUSE_KANZI -DUSE_ZSTD -DUSE_PACKJPG -DUSE_PREFLATE \
+	    -I$(PJG_DIR) $(INC_KANZI) -I$(MINGW_DEPS_X86)/include -c $(SRC) -o packpng_win_x86.o
+	rm -f libpackpng-win-x86.a
+	printf 'create libpackpng-win-x86.a\naddmod packpng_win_x86.o packjpg_win_x86.o aricoder_win_x86.o bitops_win_x86.o win7compat_win_x86.o\naddlib $(I686_KANZI)\naddlib $(PREFLATE_LIB_WIN_X86)\nsave\nend\n' | i686-w64-mingw32-ar -M
+	$(I686_CXX) -shared -static -static-libgcc -static-libstdc++ -o packpng-x86.dll \
+	    packpng_win_x86.o packjpg_win_x86.o aricoder_win_x86.o bitops_win_x86.o win7compat_win_x86.o \
+	    $(I686_KANZI) $(PREFLATE_LIB_WIN_X86) -L$(MINGW_DEPS_X86)/lib -lzstd -llzma -lz \
+	    -lws2_32 -luserenv -lbcrypt -lntdll -Wl,--out-implib,libpackpng-x86.dll.a packpng.def \
+	    -Wl,--allow-multiple-definition
+	-i686-w64-mingw32-strip packpng-x86.dll
+	@echo "built libpackpng-win-x86.a + packpng-x86.dll + libpackpng-x86.dll.a + packpng.h"
 
 # Experimental TNCP backend (opt-in -tncp). Builds the TNCP Rust staticlib first.
 # Separate target (not in `all`) — it links an extra 21 MB staticlib and the
@@ -176,16 +237,21 @@ tncp: $(SRC)
 	    -o $(TARGET) $(SRC) packjpg_lib.o aricoder_lib.o bitops_lib.o \
 	    -lzstd -llzma -lz $(KANZI_DIR)/build/libkanzi.a $(PREFLATE_LIB) $(TNCP_LIB) -lpthread $(PREFLATE_RT)
 
-# (Re)build the preflate-rs static libs (Linux + windows-gnu) from PREFLATE_SRC,
-# then strip + copy into vendor/preflate-rs/lib/. Run once before `make`/`static`/`win-full`.
-# Needs: cargo, `rustup target add x86_64-pc-windows-gnu`, and the FFI patch
-# (vendor/preflate-rs/src/ffi_oneshot.rs added to the dll crate, crate-type "staticlib").
+# (Re)build the preflate-rs static libs (Linux + windows-gnu, both arches)
+# from PREFLATE_SRC, then strip + copy into vendor/preflate-rs/lib/. Run once
+# before `make`/`static`/`win-full`/`win-x86`. Needs: cargo, `rustup target
+# add x86_64-pc-windows-gnu i686-pc-windows-gnu`, and the FFI patch
+# (vendor/preflate-rs/src/ffi_oneshot.rs added to the dll crate, crate-type
+# "staticlib"). No rustc pinning needed — see vendor/win7compat/BUILD.md for
+# why a modern rustc is fine despite Windows 7 support.
 preflate-libs:
 	cd $(PREFLATE_SRC) && cargo build --release -p preflate_rs_0_7
 	cd $(PREFLATE_SRC) && cargo build --release --target x86_64-pc-windows-gnu -p preflate_rs_0_7
-	mkdir -p $(PREFLATE_DIR)/lib/linux $(PREFLATE_DIR)/lib/win
+	cd $(PREFLATE_SRC) && cargo build --release --target i686-pc-windows-gnu -p preflate_rs_0_7
+	mkdir -p $(PREFLATE_DIR)/lib/linux $(PREFLATE_DIR)/lib/win $(PREFLATE_DIR)/lib/win-x86
 	cp $(PREFLATE_SRC)/target/release/libpreflate_rs_0_7.a $(PREFLATE_DIR)/lib/linux/
 	cp $(PREFLATE_SRC)/target/x86_64-pc-windows-gnu/release/libpreflate_rs_0_7.a $(PREFLATE_DIR)/lib/win/
+	cp $(PREFLATE_SRC)/target/i686-pc-windows-gnu/release/libpreflate_rs_0_7.a $(PREFLATE_DIR)/lib/win-x86/
 	strip --strip-debug $(PREFLATE_DIR)/lib/linux/libpreflate_rs_0_7.a || true
 
 asan: $(SRC)
@@ -196,17 +262,39 @@ win: $(SRC)
 
 # Full-featured Windows build with tovyCIP (kanzi + zstd + packJPG). Statically
 # linked — verify with: x86_64-w64-mingw32-objdump -x $(WIN_FULL_TARGET) | grep -i '\.dll'
-# (expect only KERNEL32.dll + msvcrt.dll). Verified byte-exact round-trip on
-# Windows 10, and bit-identical .ppg output to the Linux build.
+# (expect KERNEL32/msvcrt/ntdll/USERENV/WS2_32/bcrypt — all present since
+# Windows Vista). Verified byte-exact round-trip on Windows 10 AND Windows 7
+# SP1 (17/17 real PNGs, -th0 multithreaded, -ver), bit-identical .ppg output
+# to the Linux build. The vendor/win7compat shim (linked in below) is what
+# makes Windows 7 work — see its BUILD.md.
 win-full: $(SRC)
 	$(MINGW_CXX) $(MINGW_FLAGS) -DBUILD_LIB -I$(PJG_DIR) -c $(PJG_DIR)/packjpg.cpp -o packjpg_win.o
 	$(MINGW_CXX) $(MINGW_FLAGS) -c $(PJG_DIR)/aricoder.cpp -o aricoder_win.o
 	$(MINGW_CXX) $(MINGW_FLAGS) -c $(PJG_DIR)/bitops.cpp   -o bitops_win.o
+	$(MINGW_CXX) $(MINGW_FLAGS) -c $(WIN7COMPAT_SRC) -o win7compat_win.o
 	$(MINGW_CXX) $(MINGW_FLAGS) -static -static-libgcc -static-libstdc++ \
 	    -DLZMA_API_STATIC -DUSE_KANZI -DUSE_ZSTD -DUSE_PACKJPG -DUSE_PREFLATE \
 	    -I$(PJG_DIR) $(INC_KANZI) -I$(MINGW_DEPS)/include \
-	    -o $(WIN_FULL_TARGET) $(SRC) packjpg_win.o aricoder_win.o bitops_win.o \
+	    -o $(WIN_FULL_TARGET) $(SRC) packjpg_win.o aricoder_win.o bitops_win.o win7compat_win.o \
 	    -L$(MINGW_DEPS)/lib -lzstd -llzma -lz $(MINGW_KANZI) $(PREFLATE_LIB_WIN) -lws2_32 $(PREFLATE_RT_WIN)
+
+# Same as win-full, targeting 32-bit Windows (i686) — for Windows 7 x86 and
+# any other 32-bit Windows. Verify: i686-w64-mingw32-objdump -x
+# $(WIN_X86_TARGET) | grep -i '\.dll' (expect the same 6 Win7-safe DLLs as
+# win-full). Verified byte-exact round-trip on Windows 7 SP1 the same way.
+# --allow-multiple-definition: see the comment on lib-win-x86 above — same
+# reason, same fix, only needed on i686.
+win-x86: $(SRC)
+	$(I686_CXX) $(MINGW_FLAGS) -DBUILD_LIB -I$(PJG_DIR) -c $(PJG_DIR)/packjpg.cpp -o packjpg_win_x86.o
+	$(I686_CXX) $(MINGW_FLAGS) -c $(PJG_DIR)/aricoder.cpp -o aricoder_win_x86.o
+	$(I686_CXX) $(MINGW_FLAGS) -c $(PJG_DIR)/bitops.cpp   -o bitops_win_x86.o
+	$(I686_CXX) $(MINGW_FLAGS) -c $(WIN7COMPAT_SRC) -o win7compat_win_x86.o
+	$(I686_CXX) $(MINGW_FLAGS) -static -static-libgcc -static-libstdc++ \
+	    -DLZMA_API_STATIC -DUSE_KANZI -DUSE_ZSTD -DUSE_PACKJPG -DUSE_PREFLATE \
+	    -I$(PJG_DIR) $(INC_KANZI) -I$(MINGW_DEPS_X86)/include \
+	    -o $(WIN_X86_TARGET) $(SRC) packjpg_win_x86.o aricoder_win_x86.o bitops_win_x86.o win7compat_win_x86.o \
+	    -L$(MINGW_DEPS_X86)/lib -lzstd -llzma -lz $(I686_KANZI) $(PREFLATE_LIB_WIN_X86) -lws2_32 $(PREFLATE_RT_WIN) \
+	    -Wl,--allow-multiple-definition
 
 clean:
 	rm -f $(TARGET) $(TARGET)_asan $(WIN_TARGET) $(WIN_FULL_TARGET) *.o

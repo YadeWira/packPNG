@@ -69,7 +69,7 @@
 
 /* ─── version ────────────────────────────────────────────────────────────── */
 
-static const char* subversion = "a";  // 2.0a — libpackPNG in-memory API + MT-by-default (format unchanged)
+static const char* subversion = "b";  // 2.0b — Windows 7 x86/x86_64 support (win7compat shim, format unchanged)
 static const char* author     = "Yade Bravo (YadeWira)";
 // 2.0 LTS — first long-term-support release. The wire format (magics
 // TCIP/TVCP/TMCP/TCIJ/TCIM/TNCP/TPCL and their layouts) is now FROZEN: every
@@ -883,8 +883,8 @@ static bool lzma_enc(const uint8_t* in, size_t insz, std::vector<uint8_t>& out) 
 static bool lzma_dec(const uint8_t* in, size_t insz,
                      std::vector<uint8_t>& out, size_t expected)
 {
-    static const size_t MAX_RAW = 1ull << 36;  // 64 GB sanity cap (real corpora can have >1GB raw pixels)
-    if (expected > MAX_RAW) {
+    static const uint64_t MAX_RAW = 1ull << 36;  // 64 GB sanity cap (real corpora can have >1GB raw pixels)
+    if ((uint64_t)expected > MAX_RAW) {
         snprintf(errormessage, MSG_SIZE, "LZMA decode: implausible raw size %zu (>64GB)", expected);
         return false;
     }
@@ -934,8 +934,8 @@ static bool zstd_dec_long(const uint8_t* in, size_t insz,
     // Sanity-cap the claimed raw size — corrupted .tcip headers can claim
     // an absurd "expected" that triggers a multi-TB allocation. 1 GB ceiling
     // is well above any realistic PNG batch.
-    static const size_t MAX_RAW = 1ull << 36;  // 64 GB
-    if (expected > MAX_RAW) {
+    static const uint64_t MAX_RAW = 1ull << 36;  // 64 GB
+    if ((uint64_t)expected > MAX_RAW) {
         snprintf(errormessage, MSG_SIZE, "ZSTD-long decode: implausible raw size %zu (>64GB)", expected);
         return false;
     }
@@ -951,8 +951,8 @@ static bool zstd_dec_long(const uint8_t* in, size_t insz,
 }
 static bool zstd_dec(const uint8_t* in, size_t insz,
                      std::vector<uint8_t>& out, size_t expected) {
-    static const size_t MAX_RAW = 1ull << 36;  // 64 GB sanity cap (real corpora can have >1GB raw pixels)
-    if (expected > MAX_RAW) {
+    static const uint64_t MAX_RAW = 1ull << 36;  // 64 GB sanity cap (real corpora can have >1GB raw pixels)
+    if ((uint64_t)expected > MAX_RAW) {
         snprintf(errormessage, MSG_SIZE, "ZSTD decode: implausible raw size %zu (>64GB)", expected);
         return false;
     }
@@ -1004,8 +1004,8 @@ static bool fl2_enc(const uint8_t* in, size_t insz, std::vector<uint8_t>& out) {
 }
 static bool fl2_dec(const uint8_t* in, size_t insz,
                     std::vector<uint8_t>& out, size_t expected) {
-    static const size_t MAX_RAW = 1ull << 36;  // 64 GB sanity cap (real corpora can have >1GB raw pixels)
-    if (expected > MAX_RAW) {
+    static const uint64_t MAX_RAW = 1ull << 36;  // 64 GB sanity cap (real corpora can have >1GB raw pixels)
+    if ((uint64_t)expected > MAX_RAW) {
         snprintf(errormessage, MSG_SIZE, "FL2 decode: implausible raw size %zu (>64GB)", expected);
         return false;
     }
@@ -1077,8 +1077,8 @@ namespace { struct membuf : std::streambuf {
 
 static bool kanzi_dec_pipe(const uint8_t* in, size_t insz,
                            std::vector<uint8_t>& out, size_t expected) {
-    static const size_t MAX_RAW = 1ull << 36;  // 64 GB sanity cap (real corpora can have >1GB raw pixels)
-    if (expected > MAX_RAW) {
+    static const uint64_t MAX_RAW = 1ull << 36;  // 64 GB sanity cap (real corpora can have >1GB raw pixels)
+    if ((uint64_t)expected > MAX_RAW) {
         snprintf(errormessage, MSG_SIZE, "Kanzi decode: implausible raw size %zu (>64GB)", expected);
         return false;
     }
@@ -1190,10 +1190,10 @@ static bool preflate_compress(const std::vector<uint8_t>& in, std::vector<uint8_
     return true;
 }
 static bool preflate_recreate(const uint8_t* in, size_t in_len, std::vector<uint8_t>& out) {
-    static const size_t MAX_RAW = 1ull << 32;  // 4 GB cap vs corrupt container
+    static const uint64_t MAX_RAW = 1ull << 32;  // 4 GB cap vs corrupt container
     uint8_t* p = nullptr; size_t n = 0;
     if (pf_container_recreate(in, in_len, &p, &n) != 0 || !p) return false;
-    if (n > MAX_RAW) { pf_free(p, n); return false; }
+    if ((uint64_t)n > MAX_RAW) { pf_free(p, n); return false; }
     out.assign(p, p + n);
     pf_free(p, n);
     return true;
@@ -1214,10 +1214,10 @@ static bool tncp_img_compress(const std::vector<uint8_t>& plain, uint32_t w, uin
     out.assign(p, p + n); tncp_free(p, n); return true;
 }
 static bool tncp_img_decompress(const uint8_t* in, size_t in_len, std::vector<uint8_t>& out) {
-    static const size_t MAX_RAW = 1ull << 33;
+    static const uint64_t MAX_RAW = 1ull << 33;
     uint8_t* p = nullptr; size_t n = 0;
     if (tncp_decompress_image(in, in_len, &p, &n) != 0 || !p) return false;
-    if (n > MAX_RAW) { tncp_free(p, n); return false; }
+    if ((uint64_t)n > MAX_RAW) { tncp_free(p, n); return false; }
     out.assign(p, p + n); tncp_free(p, n); return true;
 }
 // Forward decls: these are defined later in the file but used by the TNCP path.
@@ -2577,8 +2577,8 @@ static bool kanzi_solid_enc_pipe(const uint8_t* in, size_t insz,
 static bool kanzi_solid_dec(const uint8_t* in, size_t insz,
                              int jobs,
                              std::vector<uint8_t>& out, size_t expected) {
-    static const size_t MAX_RAW = 1ull << 36;  // 64 GB sanity cap (real corpora can have >1GB raw pixels)
-    if (expected > MAX_RAW) {
+    static const uint64_t MAX_RAW = 1ull << 36;  // 64 GB sanity cap (real corpora can have >1GB raw pixels)
+    if ((uint64_t)expected > MAX_RAW) {
         snprintf(errormessage, MSG_SIZE, "Solid kanzi dec: implausible raw size %zu (>64GB)", expected);
         return false;
     }
@@ -3831,7 +3831,7 @@ static bool decompress_tcpm(const std::string& archive_path, const std::string& 
     uint64_t px_raw = rd_le64(buf.data() + pos); pos += 8;
     uint64_t kc     = rd_le64(buf.data() + pos); pos += 8;
     static const uint64_t MAX_RAW = 1ull << 32;
-    if (px_raw > MAX_RAW || kc > sz || pos > sz - kc) {
+    if ((uint64_t)px_raw > MAX_RAW || kc > sz || pos > sz - kc) {
         snprintf(errormessage, MSG_SIZE, "TMCP trunc/implausible px"); return false;
     }
     std::vector<uint8_t> big_px;

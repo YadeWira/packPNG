@@ -13,6 +13,7 @@ source/vendor/preflate-rs/lib/
 source/vendor/preflate-rs/target/
 source/vendor/kanzi-cpp/build/
 source/vendor/kanzi-cpp/build_win/
+source/vendor/kanzi-cpp/build_win_x86/
 
 # Release binaries — attached to GitHub Releases as assets, not tracked in-tree.
 source/packPNG-linux-*
@@ -25,7 +26,11 @@ source/libpackpng-win.a
 source/libpackpng.so
 source/packpng.dll
 source/libpackpng.dll.a
+source/libpackpng-win-x86.a
+source/packpng-x86.dll
+source/libpackpng-x86.dll.a
 source/TNCP/target/
 
 # Local connection notes / credentials (VM SSH). MUST never be committed.
 CONEXION-IA.md
+CONEXION-IA-W7.md

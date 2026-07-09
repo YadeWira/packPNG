@@ -1,5 +1,13 @@
 #CC=clang
 #CXX=clang++
+# packPNG-local patch: this Makefile bakes -march=native into every branch
+# below unconditionally (even the "Windows" one) — fine for a native build,
+# wrong for cross-compiling (bakes the BUILD HOST's CPU features, e.g. AVX2,
+# into a binary meant for possibly much older target hardware — the exact
+# audience of the Windows 7 x86 build). Override on the command line, e.g.
+# `make KANZI_ARCH_FLAGS="-march=i686 -msse2 -mfpmath=sse"`. Default
+# preserves the original upstream behavior exactly.
+KANZI_ARCH_FLAGS ?= -march=native
 OBJ_DIR = obj
 TEST_OBJ_DIR=$(OBJ_DIR)/test
 APP=kanzi
@@ -30,17 +38,17 @@ else
     DETECTED_OS := $(shell uname -s)
 endif
 
-CFLAGS += -c -std=$(C_STD) -Wall -Wextra -O3 -fPIC -pedantic -march=native
+CFLAGS += -c -std=$(C_STD) -Wall -Wextra -O3 -fPIC -pedantic $(KANZI_ARCH_FLAGS)
 
 ifeq ($(DETECTED_OS),Windows)
-	CXXFLAGS += -c -std=$(CXX_STD) -Wall -Wextra -O3 -fomit-frame-pointer -fPIC -DNDEBUG -pedantic -march=native -fno-rtti $(CONCURRENCY_FLAG)
+	CXXFLAGS += -c -std=$(CXX_STD) -Wall -Wextra -O3 -fomit-frame-pointer -fPIC -DNDEBUG -pedantic $(KANZI_ARCH_FLAGS) -fno-rtti $(CONCURRENCY_FLAG)
 else
 	ARCH ?= $(shell uname -m)
 
 	# Check for both x86_64 (Linux) and amd64 (FreeBSD)
 	ifneq ($(filter x86_64 amd64,$(ARCH)),)
 		#CXXFLAGS += -c -std=$(CXX_STD) -fsanitize=undefined -ftrapv -D_FORTIFY_SOURCE=3 -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST -fstrict-aliasing -Wall -Wextra -O3 -fomit-frame-pointer -fPIC -DNDEBUG -pedantic -march=native -fno-rtti $(CONCURRENCY_FLAG)
-		CXXFLAGS += -c -std=$(CXX_STD) -fstrict-aliasing -Wall -Wextra -O3 -fomit-frame-pointer -fPIC -DNDEBUG -pedantic -march=native -fno-rtti $(CONCURRENCY_FLAG)
+		CXXFLAGS += -c -std=$(CXX_STD) -fstrict-aliasing -Wall -Wextra -O3 -fomit-frame-pointer -fPIC -DNDEBUG -pedantic $(KANZI_ARCH_FLAGS) -fno-rtti $(CONCURRENCY_FLAG)
 	else
 		#CXXFLAGS += -c -std=$(CXX_STD) -fsanitize=signed-integer-overflow -ftrapv -D_FORTIFY_SOURCE=3 -Wall -Wextra -O3 -fPIC -DNDEBUG -pedantic -fno-rtti $(CONCURRENCY_FLAG)
 		CXXFLAGS += -c -std=$(CXX_STD) -fstrict-aliasing -Wall -Wextra -Wpedantic -Wdeprecated -O3 -fPIC -DNDEBUG -pedantic -fno-rtti $(CONCURRENCY_FLAG)
