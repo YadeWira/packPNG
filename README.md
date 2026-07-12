@@ -315,6 +315,17 @@ quarantines one, submit as false positive at
 > runtime, no DLL to ship alongside the `.exe`. Verified byte-exact on a real
 > Windows 7 SP1 install (both backends, both architectures).
 
+## Sibling projects
+
+packPNG shares a CLI/release-naming standard with two sibling recompressors by
+the same author: **[packJPG](https://github.com/YadeWira/packJPG)** (JPEG) and
+**[packMP3](https://github.com/YadeWira/packMP3.git)** (MP3). Common flags
+(`a`/`x`/`l`, `-od`, `-r`, `-fs`, `-dry`, `-ver`, `-v<n>`, `-np`, `-o`,
+`-module`, `-th<N>`, `-p`, `-d`) and release binary naming
+(`<project>_<platform>_<arch>[.exe]`) are aligned across all three where the
+underlying tool actually supports the same concept — each project keeps its
+own domain-specific backends and flags on top.
+
 ## License
 
 MIT — see `LICENSE`.
