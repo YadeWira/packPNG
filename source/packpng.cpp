@@ -69,7 +69,7 @@
 
 /* ─── version ────────────────────────────────────────────────────────────── */
 
-static const char* subversion = "b";  // 2.0b — Windows 7 x86/x86_64 support (win7compat shim, format unchanged)
+static const char* subversion = "c";  // 2.0c — cross-project CLI standard: functional -p/-d, -v<n> docs, new release naming
 static const char* author     = "Yade Bravo (YadeWira)";
 // 2.0 LTS — first long-term-support release. The wire format (magics
 // TCIP/TVCP/TMCP/TCIJ/TCIM/TNCP/TPCL and their layouts) is now FROZEN: every
@@ -197,6 +197,9 @@ static bool fs_mode = false;  // -fs: preserve source folder structure under -od
 static std::mutex g_print_mutex;
 
 static int err_tol = 1;
+// -d: strip tEXt/zTXt/iTXt/tIME on compress. Opt-in exception to the
+// byte-exact guarantee — output is pixel-exact, not byte-exact, when set.
+static bool g_discard_meta = false;
 thread_local char errormessage[MSG_SIZE] = "no error";
 
 #if defined(USE_PACKJPG)
@@ -333,6 +336,31 @@ static std::vector<uint8_t> chunk_bytes(const PngChunk& c) {
     wr_bytes(out, c.type, 4);
     wr_bytes(out, c.data.data(), c.data.size());
     wr_be32(out, c.crc);
+    return out;
+}
+
+// -d support for the whole-file preflate path (compress_png_preflate), which
+// treats the file as an opaque byte buffer and never calls parse_png. Walks
+// chunks at the raw-byte level and drops tEXt/zTXt/iTXt/tIME verbatim (same
+// 4 types parse_png's -d branch drops); everything else, including malformed
+// input, passes through byte-for-byte unchanged (fail-safe: on any parse
+// hiccup just return the original — never risk corrupting the file over a
+// metadata strip).
+static std::vector<uint8_t> strip_text_chunks(const std::vector<uint8_t>& in) {
+    if (in.size() < 8 || memcmp(in.data(), PNG_SIG, 8) != 0) return in;
+    std::vector<uint8_t> out(in.begin(), in.begin() + 8);
+    size_t pos = 8;
+    while (pos + 12 <= in.size()) {
+        uint32_t len = rd_be32(in.data() + pos);
+        const uint8_t* typ = in.data() + pos + 4;
+        size_t total = 12 + (size_t)len;
+        if (pos + total > in.size()) return in;  // malformed → don't touch anything
+        bool drop = memcmp(typ, "tEXt", 4) == 0 || memcmp(typ, "zTXt", 4) == 0 ||
+                    memcmp(typ, "iTXt", 4) == 0 || memcmp(typ, "tIME", 4) == 0;
+        if (!drop) out.insert(out.end(), in.data() + pos, in.data() + pos + total);
+        pos += total;
+        if (memcmp(typ, "IEND", 4) == 0) break;
+    }
     return out;
 }
 
@@ -514,7 +542,19 @@ static bool parse_png(const std::vector<uint8_t>& buf, PngInfo& info) {
         c.crc = rd_be32(buf.data() + pos); pos += 4;
         uint32_t chk = chunk_crc(c.type, c.data.data(), c.data.size());
         if (chk != c.crc) {
-            snprintf(errormessage, MSG_SIZE, "CRC mismatch %.4s", c.type); return false;
+            // Chunks are stored/replayed byte-exact (the original c.crc is
+            // written back verbatim, never recomputed — see wr_be32(out, c.crc)
+            // in the emitter), so a mismatched CRC doesn't threaten byte-exact
+            // reconstruction; it's just a signal the input may be non-conformant.
+            // Refuse by default (safety); -p (err_tol>=2) proceeds anyway.
+            if (err_tol >= 2) {
+                if (verbosity >= 1) {
+                    std::lock_guard<std::mutex> lk(g_print_mutex);
+                    fprintf(stderr, "%swarning%s CRC mismatch %.4s (proceeding, -p)\n", col(YL), col(R), c.type);
+                }
+            } else {
+                snprintf(errormessage, MSG_SIZE, "CRC mismatch %.4s (use -p to proceed anyway)", c.type); return false;
+            }
         }
         chunks.push_back(std::move(c));
         if (chunk_is(chunks.back(), "IEND")) break;
@@ -571,11 +611,18 @@ static bool parse_png(const std::vector<uint8_t>& buf, PngInfo& info) {
             info.post.insert(info.post.end(), cb.begin(), cb.end());
 
         } else {
-            auto cb = chunk_bytes(c);
-            if (state == BEFORE)
-                info.pre.insert(info.pre.end(), cb.begin(), cb.end());
-            else
-                post_acc.insert(post_acc.end(), cb.begin(), cb.end());
+            // -d: drop pure-text/timestamp metadata. Never touches pixels or
+            // any chunk that affects rendering (color management, transparency,
+            // physical dimensions, etc. all pass through untouched).
+            bool dropped = g_discard_meta && (chunk_is(c, "tEXt") || chunk_is(c, "zTXt") ||
+                                               chunk_is(c, "iTXt") || chunk_is(c, "tIME"));
+            if (!dropped) {
+                auto cb = chunk_bytes(c);
+                if (state == BEFORE)
+                    info.pre.insert(info.pre.end(), cb.begin(), cb.end());
+                else
+                    post_acc.insert(post_acc.end(), cb.begin(), cb.end());
+            }
         }
     }
 
@@ -3291,6 +3338,9 @@ static bool compress_png_preflate(const std::string& png_path,
     namespace fs = std::filesystem;
     auto raw = read_file(png_path);
     if (raw.empty()) { snprintf(errormessage, MSG_SIZE, "cannot read input"); return false; }
+    // -d: only for the default PNG/APNG backend (TCIP), never for MNG (this
+    // function is shared via the `sig` param — TCIM/Level A must stay opaque).
+    if (g_discard_meta && memcmp(sig, TCIP_SIG, 4) == 0) raw = strip_text_chunks(raw);
     // flags bit0: payload is the raw original (stored, no preflate). Used when
     // the preflate container fails OR doesn't beat the original (e.g. MNG that
     // is mostly already-compressed JPEG) — guarantees output never bloats.
@@ -4552,7 +4602,9 @@ static void process_file(const std::string& inpath, const std::string& src_root 
         if (do_compress) {
             vok = decompress_ppg(out, rt);
             // -ldf produces pixel-exact (not byte-exact) output; compare pixels
-            bool match = ldf_repack ? compare_png_pixels(rt, in) : (rt == in);
+            // -ldf and -d both intentionally break byte-exactness (pixel-exact
+            // repack / stripped text metadata respectively) — compare pixels.
+            bool match = (ldf_repack || g_discard_meta) ? compare_png_pixels(rt, in) : (rt == in);
             if (!vok || !match) {
                 std::lock_guard<std::mutex> lk(g_print_mutex);
                 clear_bar();
@@ -4807,16 +4859,18 @@ static void show_help() {
         "  -ver         verify byte-exact round-trip after each file\n"
         "  -o           overwrite existing outputs\n"
         "  -th<N>       worker threads (0 = auto)\n"
-        "  -np          no pause on exit       -v1 / -v2   verbose       -dry   no output\n\n"
+        "  -np          no pause on exit       -v<n>  verbose (0/1/2)   -dry   no output\n"
+        "  -p           proceed past non-fatal warnings (e.g. a chunk with a bad CRC)\n"
+        "  -d           strip tEXt/zTXt/iTXt/tIME (opt-in — output is no longer byte-exact)\n\n"
         "Backend (PNG/APNG; JNG and MNG are handled automatically by format):\n"
         "  (default)      best ratio + fast decode   (preflate + WebP-lossless)\n"
         "  -fast          much faster, weaker ratio  (kanzi + zstd)\n"
         "  -preflate-max  maximum ratio, slow        (kanzi-TPAQX; archival)\n"
         "  -tpcl          precomp-style: preflate + LZMA (general, not image-aware)\n"
         "  -tncp          experimental context-mixing coder  (needs a `make tncp` build)\n\n"
-        "Output keeps the original byte-for-byte: `x` reconstructs the exact input file.\n"
-        "Advanced/legacy flags (-m -kanzi -fl2 -perfile -ldf -kpng -sfth -deep -nofsep -fs)\n"
-        "are documented in README.md.\n\n"
+        "Output keeps the original byte-for-byte (unless -d): `x` reconstructs the exact\n"
+        "input file. Advanced/legacy flags (-m -kanzi -fl2 -perfile -ldf -kpng -sfth\n"
+        "-deep -nofsep -fs) are documented in README.md.\n\n"
         "Examples:\n"
         "  packPNG a image.png              compress one PNG\n"
         "  packPNG a -r -od out/ src/       recurse, write all outputs into out/\n"
@@ -5061,6 +5115,7 @@ int main(int argc, char** argv)
         else if (arg == "-np")        wait_exit    = false;
         else if (arg == "-o")         overwrite    = true;
         else if (arg == "-p")         err_tol      = 2;
+        else if (arg == "-d")         g_discard_meta = true;
         else if (arg == "-r")         recursive    = true;
         else if (arg == "-fs")        fs_mode      = true;
         else if (arg == "-dry")       dry_run      = true;
@@ -5447,10 +5502,10 @@ int main(int argc, char** argv)
                             auto rt = read_file(de.path().string());
                             auto orig = read_file(path);
                             if (!rt.empty() && !orig.empty()) {
-                                // -ldf pixel-compare only applies to PNG path
-                                // (lossless re-encode of unmatched IDATs); JNG
-                                // round-trip is always byte-exact.
-                                match = (ftype != F_JNG && ldf_repack)
+                                // -ldf/-d pixel-compare only applies to PNG path
+                                // (lossless re-encode of unmatched IDATs / stripped
+                                // text metadata); JNG round-trip is always byte-exact.
+                                match = (ftype != F_JNG && (ldf_repack || g_discard_meta))
                                     ? compare_png_pixels(rt, orig)
                                     : (rt == orig);
                                 vok = true;

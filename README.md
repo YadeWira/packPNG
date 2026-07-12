@@ -183,15 +183,24 @@ Per-file (.ppg) flags:
 
 General:
   -ver         verify round-trip after processing
-  -v1 / -v2    verbose output
+  -v<n>        verbose output (0/1/2)
   -np          no pause after processing
   -o           overwrite existing output files
   -r           recurse into subdirectories
+  -fs          preserve source folder structure under -od when -r expands a dir
   -dry         dry run (no output files written)
   -th<N>       worker threads (0 = auto, recommended for tovyCIP)
   -sfth        parallel brute-force within each file
   -od<path>    write output to directory or .ppg file (.tcip / .ppgs also accepted)
   -module      machine-friendly output
+  -p           proceed past non-fatal warnings (e.g. a chunk with a bad CRC —
+               the original bytes are stored/replayed verbatim either way, so
+               this never risks byte-exactness, it's a purely defensive gate)
+  -d           strip tEXt/zTXt/iTXt/tIME before compressing — the ONE opt-in
+               exception to the byte-exact guarantee (round-trip is then only
+               pixel-exact; -ver checks pixels instead of raw bytes when -d is
+               set). Never touches IHDR/PLTE/IDAT/IEND or color-management/
+               transparency/physical-dimension chunks.
   --no-color   disable ANSI color
 ```
 

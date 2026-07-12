@@ -16,8 +16,12 @@ source/vendor/kanzi-cpp/build_win/
 source/vendor/kanzi-cpp/build_win_x86/
 
 # Release binaries — attached to GitHub Releases as assets, not tracked in-tree.
+# Old naming (pre-2.0c) and the current cross-project standard naming
+# (packPNG_<platform>_<arch>[.exe], agreed with packJPG/packMP3).
 source/packPNG-linux-*
 source/packPNG-windows-*
+source/packPNG_linux_*
+source/packPNG_win_*
 
 # libpackPNG static libraries — fat archives built by `make lib` / `make lib-win`
 # (-march=native on Linux); regenerate locally. The public header packpng.h IS tracked.
