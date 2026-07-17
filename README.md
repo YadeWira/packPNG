@@ -326,6 +326,13 @@ the same author: **[packJPG](https://github.com/YadeWira/packJPG)** (JPEG) and
 underlying tool actually supports the same concept — each project keeps its
 own domain-specific backends and flags on top.
 
+## Contact
+
+* **Repository:** https://github.com/YadeWira/packPNG
+* **Issues:** https://github.com/YadeWira/packPNG/issues
+* **Discussion thread (encode.su):** https://encode.su/threads/4492-packPNG-Lossless-PNG-APNG-recompressor
+* **Support:** https://www.patreon.com/YadeWira
+
 ## License
 
 MIT — see `LICENSE`.
