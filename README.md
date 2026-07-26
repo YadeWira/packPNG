@@ -121,6 +121,11 @@ packPNG is also a **library** — static (`.a`) and shared (`.so` / `.dll`) — 
 small C API (`source/packpng.h`) so archivers and asset pipelines can embed the
 codec. **Multithreading is on by default.**
 
+The library bundles a compiled copy of packJPG (for the JNG backend) whose
+internal symbols are automatically prefix-isolated at build time
+(`source/isolate_pjg_symbols.sh`) — safe to link alongside a *separate*,
+standalone packJPG library in the same binary without symbol collisions.
+
 ```bash
 make lib          # Linux:          libpackpng.a + libpackpng.so + packpng.h
 make lib-win      # Windows x86-64: libpackpng-win.a + packpng.dll + libpackpng.dll.a + packpng.def

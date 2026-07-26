@@ -175,12 +175,14 @@ lib: $(SRC) packpng.h
 	$(CXX) $(CXXFLAGS) -fPIC -c $(PJG_DIR)/bitops.cpp   -o bitops_lib.o
 	$(CXX) $(CXXFLAGS) -fPIC -DBUILD_LIB -DUSE_KANZI -DUSE_ZSTD -DUSE_PACKJPG -DUSE_PREFLATE \
 	    -I$(PJG_DIR) $(INC_KANZI) -c $(SRC) -o packpng_lib.o
+	./isolate_pjg_symbols.sh nm objcopy packjpg_lib.o aricoder_lib.o bitops_lib.o -- \
+	    packjpg_lib.o aricoder_lib.o bitops_lib.o packpng_lib.o
 	rm -f libpackpng.a
 	printf 'create libpackpng.a\naddmod packpng_lib.o packjpg_lib.o aricoder_lib.o bitops_lib.o\naddlib $(KANZI_DIR)/build/libkanzi.a\naddlib $(PREFLATE_LIB)\nsave\nend\n' | ar -M
 	$(CXX) -shared -o libpackpng.so packpng_lib.o packjpg_lib.o aricoder_lib.o bitops_lib.o \
 	    $(KANZI_DIR)/build/libkanzi.a $(PREFLATE_LIB) -lzstd -llzma -lz -lpthread -ldl -lm
 	-strip libpackpng.so
-	@echo "built libpackpng.a + libpackpng.so + packpng.h"
+	@echo "built libpackpng.a + libpackpng.so + packpng.h (packJPG symbols isolated, ppng_pjg_ prefix)"
 
 # libpackPNG for Windows (mingw): static .a + DLL (+ import lib via packpng.def).
 # The .a also bundles the win7compat shim so any consumer gets Windows 7
@@ -192,6 +194,9 @@ lib-win: $(SRC) packpng.h packpng.def
 	$(MINGW_CXX) $(MINGW_FLAGS) -c $(WIN7COMPAT_SRC) -o win7compat_win.o
 	$(MINGW_CXX) $(MINGW_FLAGS) -DBUILD_LIB -DLZMA_API_STATIC -DUSE_KANZI -DUSE_ZSTD -DUSE_PACKJPG -DUSE_PREFLATE \
 	    -I$(PJG_DIR) $(INC_KANZI) -I$(MINGW_DEPS)/include -c $(SRC) -o packpng_win.o
+	./isolate_pjg_symbols.sh x86_64-w64-mingw32-nm x86_64-w64-mingw32-objcopy \
+	    packjpg_win.o aricoder_win.o bitops_win.o -- \
+	    packjpg_win.o aricoder_win.o bitops_win.o packpng_win.o
 	rm -f libpackpng-win.a
 	printf 'create libpackpng-win.a\naddmod packpng_win.o packjpg_win.o aricoder_win.o bitops_win.o win7compat_win.o\naddlib $(MINGW_KANZI)\naddlib $(PREFLATE_LIB_WIN)\nsave\nend\n' | x86_64-w64-mingw32-ar -M
 	$(MINGW_CXX) -shared -static -static-libgcc -static-libstdc++ -o packpng.dll \
@@ -199,7 +204,7 @@ lib-win: $(SRC) packpng.h packpng.def
 	    $(MINGW_KANZI) $(PREFLATE_LIB_WIN) -L$(MINGW_DEPS)/lib -lzstd -llzma -lz \
 	    -lws2_32 -luserenv -lbcrypt -lntdll -Wl,--out-implib,libpackpng.dll.a packpng.def
 	-x86_64-w64-mingw32-strip packpng.dll
-	@echo "built libpackpng-win.a + packpng.dll + libpackpng.dll.a + packpng.h"
+	@echo "built libpackpng-win.a + packpng.dll + libpackpng.dll.a + packpng.h (packJPG symbols isolated)"
 
 # Same as lib-win, targeting 32-bit Windows (i686). Reuses packpng.def
 # unchanged — same C API, only the target architecture differs.
@@ -215,6 +220,9 @@ lib-win-x86: $(SRC) packpng.h packpng.def
 	$(I686_CXX) $(MINGW_FLAGS) -c $(WIN7COMPAT_SRC) -o win7compat_win_x86.o
 	$(I686_CXX) $(MINGW_FLAGS) -DBUILD_LIB -DLZMA_API_STATIC -DUSE_KANZI -DUSE_ZSTD -DUSE_PACKJPG -DUSE_PREFLATE \
 	    -I$(PJG_DIR) $(INC_KANZI) -I$(MINGW_DEPS_X86)/include -c $(SRC) -o packpng_win_x86.o
+	./isolate_pjg_symbols.sh i686-w64-mingw32-nm i686-w64-mingw32-objcopy \
+	    packjpg_win_x86.o aricoder_win_x86.o bitops_win_x86.o -- \
+	    packjpg_win_x86.o aricoder_win_x86.o bitops_win_x86.o packpng_win_x86.o
 	rm -f libpackpng-win-x86.a
 	printf 'create libpackpng-win-x86.a\naddmod packpng_win_x86.o packjpg_win_x86.o aricoder_win_x86.o bitops_win_x86.o win7compat_win_x86.o\naddlib $(I686_KANZI)\naddlib $(PREFLATE_LIB_WIN_X86)\nsave\nend\n' | i686-w64-mingw32-ar -M
 	$(I686_CXX) -shared -static -static-libgcc -static-libstdc++ -o packpng-x86.dll \
@@ -223,7 +231,7 @@ lib-win-x86: $(SRC) packpng.h packpng.def
 	    -lws2_32 -luserenv -lbcrypt -lntdll -Wl,--out-implib,libpackpng-x86.dll.a packpng.def \
 	    -Wl,--allow-multiple-definition
 	-i686-w64-mingw32-strip packpng-x86.dll
-	@echo "built libpackpng-win-x86.a + packpng-x86.dll + libpackpng-x86.dll.a + packpng.h"
+	@echo "built libpackpng-win-x86.a + packpng-x86.dll + libpackpng-x86.dll.a + packpng.h (packJPG symbols isolated)"
 
 # Experimental TNCP backend (opt-in -tncp). Builds the TNCP Rust staticlib first.
 # Separate target (not in `all`) — it links an extra 21 MB staticlib and the

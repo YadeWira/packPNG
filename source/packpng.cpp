@@ -69,7 +69,7 @@
 
 /* ─── version ────────────────────────────────────────────────────────────── */
 
-static const char* subversion = "c";  // 2.0c — cross-project CLI standard: functional -p/-d, -v<n> docs, new release naming
+static const char* subversion = "d";  // 2.0d — libpackPNG: isolate vendored packJPG symbols (ppng_pjg_ prefix), avoids link collisions
 static const char* author     = "Yade Bravo (YadeWira)";
 // 2.0 LTS — first long-term-support release. The wire format (magics
 // TCIP/TVCP/TMCP/TCIJ/TCIM/TNCP/TPCL and their layouts) is now FROZEN: every
