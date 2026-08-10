@@ -143,6 +143,10 @@ packpng_decompress_file("image.ppg", "out/");   /* → out/image.png, byte-exact
 unsigned char* out; size_t out_len;
 packpng_compress_mem(png, png_len, "image.png", &out, &out_len, PACKPNG_TCIP);
 /* ... use out/out_len ... */  packpng_free(out);
+
+/* Decompressing untrusted/embedded input? Cap the output size first. */
+packpng_set_max_output_size(64 * 1024 * 1024);   /* reject anything claiming >64MB */
+packpng_decompress_mem(in, in_len, &out, &out_len);
 ```
 
 Prebuilt SDK bundles (static + shared + header) are attached to every

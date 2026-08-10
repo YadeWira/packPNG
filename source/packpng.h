@@ -53,6 +53,14 @@ void packpng_free(unsigned char* p);
 /* Override the worker-thread count for subsequent calls (0 = auto = default). */
 void packpng_set_threads(int n);
 
+/* Cap the decompressed/reconstructed output size for subsequent
+ * packpng_decompress_* calls, in bytes (0 = no additional limit beyond the
+ * library's internal sanity caps, the default). Decompressing a .ppg whose
+ * declared output would exceed this returns an error instead of allocating.
+ * Use this when decompressing untrusted input (e.g. embedded/attacker-
+ * supplied images) to bound worst-case memory use. */
+void packpng_set_max_output_size(size_t n);
+
 /* Last error message (thread-local). Valid until the next API call. */
 const char* packpng_last_error(void);
 

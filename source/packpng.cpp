@@ -69,7 +69,7 @@
 
 /* ─── version ────────────────────────────────────────────────────────────── */
 
-static const char* subversion = "d";  // 2.0d — libpackPNG: isolate vendored packJPG symbols (ppng_pjg_ prefix), avoids link collisions
+static const char* subversion = "e";  // 2.0e — libpackPNG: packpng_set_max_output_size() decompression-bomb guard
 static const char* author     = "Yade Bravo (YadeWira)";
 // 2.0 LTS — first long-term-support release. The wire format (magics
 // TCIP/TVCP/TMCP/TCIJ/TCIM/TNCP/TPCL and their layouts) is now FROZEN: every
@@ -200,6 +200,16 @@ static int err_tol = 1;
 // -d: strip tEXt/zTXt/iTXt/tIME on compress. Opt-in exception to the
 // byte-exact guarantee — output is pixel-exact, not byte-exact, when set.
 static bool g_discard_meta = false;
+// packpng_set_max_output_size: opt-in exact ceiling on decoded output size,
+// checked before any large allocation. 0 (default) = no additional
+// restriction beyond the existing internal sanity caps — unlike packJPG's
+// pjglib_set_max_output_size (non-zero default), packPNG defaults to 0
+// deliberately: legitimate PNGs (scans, scientific/medical imaging) can
+// exceed a JPEG-appropriate default like 256MB, so a non-zero default here
+// would risk silently breaking existing large-file consumers. Callers who
+// know their exact expected size (e.g. from their own container format,
+// like packMP3's ID3v2 APIC size field) should set it explicitly.
+static size_t g_max_output_size = 0;
 thread_local char errormessage[MSG_SIZE] = "no error";
 
 #if defined(USE_PACKJPG)
@@ -927,12 +937,33 @@ static bool lzma_enc(const uint8_t* in, size_t insz, std::vector<uint8_t>& out) 
     return true;
 }
 
+// Decode-time output-size gate, checked before any large allocation/resize.
+// Two independent ceilings: `internal_cap` (fixed, protects against
+// obviously-corrupt headers regardless of configuration) and the caller-
+// configurable g_max_output_size (0 = not set, only the internal cap
+// applies — see packpng_set_max_output_size). Returns true if `sz` is
+// within both; on rejection, sets errormessage identifying which one fired
+// and returns false, so callers can distinguish "you configured a limit
+// and this legitimately exceeds it" from "this input looks corrupt".
+static bool check_output_cap(uint64_t sz, uint64_t internal_cap, const char* decoder_name) {
+    if (g_max_output_size && sz > (uint64_t)g_max_output_size) {
+        snprintf(errormessage, MSG_SIZE, "%s: output size %llu exceeds configured max_output_size (%zu)",
+                 decoder_name, (unsigned long long)sz, g_max_output_size);
+        return false;
+    }
+    if (sz > internal_cap) {
+        snprintf(errormessage, MSG_SIZE, "%s: implausible raw size %llu (>%lluGB)",
+                 decoder_name, (unsigned long long)sz, (unsigned long long)(internal_cap >> 30));
+        return false;
+    }
+    return true;
+}
+
 static bool lzma_dec(const uint8_t* in, size_t insz,
                      std::vector<uint8_t>& out, size_t expected)
 {
     static const uint64_t MAX_RAW = 1ull << 36;  // 64 GB sanity cap (real corpora can have >1GB raw pixels)
-    if ((uint64_t)expected > MAX_RAW) {
-        snprintf(errormessage, MSG_SIZE, "LZMA decode: implausible raw size %zu (>64GB)", expected);
+    if (!check_output_cap(expected, MAX_RAW, "LZMA decode")) {
         return false;
     }
     out.resize(expected);
@@ -982,8 +1013,7 @@ static bool zstd_dec_long(const uint8_t* in, size_t insz,
     // an absurd "expected" that triggers a multi-TB allocation. 1 GB ceiling
     // is well above any realistic PNG batch.
     static const uint64_t MAX_RAW = 1ull << 36;  // 64 GB
-    if ((uint64_t)expected > MAX_RAW) {
-        snprintf(errormessage, MSG_SIZE, "ZSTD-long decode: implausible raw size %zu (>64GB)", expected);
+    if (!check_output_cap(expected, MAX_RAW, "ZSTD-long decode")) {
         return false;
     }
     out.resize(expected);
@@ -999,8 +1029,7 @@ static bool zstd_dec_long(const uint8_t* in, size_t insz,
 static bool zstd_dec(const uint8_t* in, size_t insz,
                      std::vector<uint8_t>& out, size_t expected) {
     static const uint64_t MAX_RAW = 1ull << 36;  // 64 GB sanity cap (real corpora can have >1GB raw pixels)
-    if ((uint64_t)expected > MAX_RAW) {
-        snprintf(errormessage, MSG_SIZE, "ZSTD decode: implausible raw size %zu (>64GB)", expected);
+    if (!check_output_cap(expected, MAX_RAW, "ZSTD decode")) {
         return false;
     }
     out.resize(expected);
@@ -1052,8 +1081,7 @@ static bool fl2_enc(const uint8_t* in, size_t insz, std::vector<uint8_t>& out) {
 static bool fl2_dec(const uint8_t* in, size_t insz,
                     std::vector<uint8_t>& out, size_t expected) {
     static const uint64_t MAX_RAW = 1ull << 36;  // 64 GB sanity cap (real corpora can have >1GB raw pixels)
-    if ((uint64_t)expected > MAX_RAW) {
-        snprintf(errormessage, MSG_SIZE, "FL2 decode: implausible raw size %zu (>64GB)", expected);
+    if (!check_output_cap(expected, MAX_RAW, "FL2 decode")) {
         return false;
     }
     out.resize(expected);
@@ -1125,8 +1153,7 @@ namespace { struct membuf : std::streambuf {
 static bool kanzi_dec_pipe(const uint8_t* in, size_t insz,
                            std::vector<uint8_t>& out, size_t expected) {
     static const uint64_t MAX_RAW = 1ull << 36;  // 64 GB sanity cap (real corpora can have >1GB raw pixels)
-    if ((uint64_t)expected > MAX_RAW) {
-        snprintf(errormessage, MSG_SIZE, "Kanzi decode: implausible raw size %zu (>64GB)", expected);
+    if (!check_output_cap(expected, MAX_RAW, "Kanzi decode")) {
         return false;
     }
     try {
@@ -1239,8 +1266,15 @@ static bool preflate_compress(const std::vector<uint8_t>& in, std::vector<uint8_
 static bool preflate_recreate(const uint8_t* in, size_t in_len, std::vector<uint8_t>& out) {
     static const uint64_t MAX_RAW = 1ull << 32;  // 4 GB cap vs corrupt container
     uint8_t* p = nullptr; size_t n = 0;
+    // NOTE: unlike the other decode paths, this check is post-hoc — the
+    // Rust preflate library already allocated+filled `p` internally before
+    // returning here (its FFI takes no size hint). check_output_cap still
+    // rejects/frees an oversized result and honors g_max_output_size, but
+    // it cannot prevent the initial allocation the way the pre-checked
+    // paths above do. This is the path TCIP (the default backend) decode
+    // goes through.
     if (pf_container_recreate(in, in_len, &p, &n) != 0 || !p) return false;
-    if ((uint64_t)n > MAX_RAW) { pf_free(p, n); return false; }
+    if (!check_output_cap(n, MAX_RAW, "preflate recreate")) { pf_free(p, n); return false; }
     out.assign(p, p + n);
     pf_free(p, n);
     return true;
@@ -1263,8 +1297,8 @@ static bool tncp_img_compress(const std::vector<uint8_t>& plain, uint32_t w, uin
 static bool tncp_img_decompress(const uint8_t* in, size_t in_len, std::vector<uint8_t>& out) {
     static const uint64_t MAX_RAW = 1ull << 33;
     uint8_t* p = nullptr; size_t n = 0;
-    if (tncp_decompress_image(in, in_len, &p, &n) != 0 || !p) return false;
-    if ((uint64_t)n > MAX_RAW) { tncp_free(p, n); return false; }
+    if (tncp_decompress_image(in, in_len, &p, &n) != 0 || !p) return false;  // post-hoc, same caveat as preflate_recreate
+    if (!check_output_cap(n, MAX_RAW, "TNCP decode")) { tncp_free(p, n); return false; }
     out.assign(p, p + n); tncp_free(p, n); return true;
 }
 // Forward decls: these are defined later in the file but used by the TNCP path.
@@ -2625,8 +2659,7 @@ static bool kanzi_solid_dec(const uint8_t* in, size_t insz,
                              int jobs,
                              std::vector<uint8_t>& out, size_t expected) {
     static const uint64_t MAX_RAW = 1ull << 36;  // 64 GB sanity cap (real corpora can have >1GB raw pixels)
-    if ((uint64_t)expected > MAX_RAW) {
-        snprintf(errormessage, MSG_SIZE, "Solid kanzi dec: implausible raw size %zu (>64GB)", expected);
+    if (!check_output_cap(expected, MAX_RAW, "Solid kanzi decode")) {
         return false;
     }
     try {
@@ -3881,9 +3914,10 @@ static bool decompress_tcpm(const std::string& archive_path, const std::string& 
     uint64_t px_raw = rd_le64(buf.data() + pos); pos += 8;
     uint64_t kc     = rd_le64(buf.data() + pos); pos += 8;
     static const uint64_t MAX_RAW = 1ull << 32;
-    if ((uint64_t)px_raw > MAX_RAW || kc > sz || pos > sz - kc) {
+    if (kc > sz || pos > sz - kc) {
         snprintf(errormessage, MSG_SIZE, "TMCP trunc/implausible px"); return false;
     }
+    if (!check_output_cap(px_raw, MAX_RAW, "TMCP decode")) return false;
     std::vector<uint8_t> big_px;
     if (!kanzi_solid_dec(buf.data() + pos, (size_t)kc, 4, big_px, (size_t)px_raw)) return false;
 
@@ -4910,6 +4944,8 @@ static std::string lib_tmpdir() {
 extern "C" {
 
 void packpng_set_threads(int n) { g_lib_threads = (n > 0) ? n : 0; }
+
+void packpng_set_max_output_size(size_t n) { g_max_output_size = n; }
 
 int packpng_compress_file(const char* in_path, const char* out_path, packpng_backend backend) {
     if (!in_path || !out_path) { snprintf(errormessage, MSG_SIZE, "null argument"); return 1; }
