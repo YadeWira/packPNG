@@ -61,6 +61,11 @@ void packpng_set_threads(int n);
  * supplied images) to bound worst-case memory use. */
 void packpng_set_max_output_size(size_t n);
 
+/* Current max_output_size setting (0 = unrestricted, the default). Use this
+ * to save/restore the prior value around a scoped call instead of assuming
+ * a default. */
+size_t packpng_get_max_output_size(void);
+
 /* Last error message (thread-local). Valid until the next API call. */
 const char* packpng_last_error(void);
 

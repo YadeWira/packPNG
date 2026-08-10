@@ -69,7 +69,7 @@
 
 /* ─── version ────────────────────────────────────────────────────────────── */
 
-static const char* subversion = "e";  // 2.0e — libpackPNG: packpng_set_max_output_size() decompression-bomb guard
+static const char* subversion = "f";  // 2.0f — libpackPNG: packpng_get_max_output_size() + fix error-message stomping on the preflate-recreate cap path
 static const char* author     = "Yade Bravo (YadeWira)";
 // 2.0 LTS — first long-term-support release. The wire format (magics
 // TCIP/TVCP/TMCP/TCIJ/TCIM/TNCP/TPCL and their layouts) is now FROZEN: every
@@ -1273,7 +1273,10 @@ static bool preflate_recreate(const uint8_t* in, size_t in_len, std::vector<uint
     // it cannot prevent the initial allocation the way the pre-checked
     // paths above do. This is the path TCIP (the default backend) decode
     // goes through.
-    if (pf_container_recreate(in, in_len, &p, &n) != 0 || !p) return false;
+    if (pf_container_recreate(in, in_len, &p, &n) != 0 || !p) {
+        snprintf(errormessage, MSG_SIZE, "preflate recreate: container decode failed (corrupt or unsupported)");
+        return false;
+    }
     if (!check_output_cap(n, MAX_RAW, "preflate recreate")) { pf_free(p, n); return false; }
     out.assign(p, p + n);
     pf_free(p, n);
@@ -3769,7 +3772,7 @@ static bool decompress_tcpf(const std::string& archive_path, const std::string& 
         // stored: the payload IS the original file bytes
         png.assign(buf.begin() + pos, buf.begin() + pos + blob_sz);
     } else if (!preflate_recreate(buf.data() + pos, blob_sz, png)) {
-        snprintf(errormessage, MSG_SIZE, "preflate recreate failed"); return false;
+        return false; // preflate_recreate already set a specific errormessage
     }
     if (orig_sz != 0 && png.size() != orig_sz) {
         snprintf(errormessage, MSG_SIZE, "TCIP size mismatch: got %zu, expected %llu",
@@ -4946,6 +4949,7 @@ extern "C" {
 void packpng_set_threads(int n) { g_lib_threads = (n > 0) ? n : 0; }
 
 void packpng_set_max_output_size(size_t n) { g_max_output_size = n; }
+size_t packpng_get_max_output_size(void) { return g_max_output_size; }
 
 int packpng_compress_file(const char* in_path, const char* out_path, packpng_backend backend) {
     if (!in_path || !out_path) { snprintf(errormessage, MSG_SIZE, "null argument"); return 1; }

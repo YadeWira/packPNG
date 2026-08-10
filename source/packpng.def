@@ -6,5 +6,6 @@ packpng_decompress_mem
 packpng_free
 packpng_set_threads
 packpng_set_max_output_size
+packpng_get_max_output_size
 packpng_last_error
 packpng_version
