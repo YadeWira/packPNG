@@ -69,7 +69,7 @@
 
 /* ─── version ────────────────────────────────────────────────────────────── */
 
-static const char* subversion = "g";  // 2.0g — Windows builds now use the posix mingw thread-model driver (was win32-threads) — avoids a real deadlock/crash class when mixed with other posix-built libs (e.g. packJPG >=4.0e)
+static const char* subversion = "h";  // 2.0h — fix `l` (list): recognized only the pre-2.0 legacy magic, so it rejected every file the current version produces as "not a PPG file"
 static const char* author     = "Yade Bravo (YadeWira)";
 // 2.0 LTS — first long-term-support release. The wire format (magics
 // TCIP/TVCP/TMCP/TCIJ/TCIM/TNCP/TPCL and their layouts) is now FROZEN: every
@@ -4718,16 +4718,126 @@ static void collect(const std::string& path) {
 
 /* ─── list PPG info ──────────────────────────────────────────────────────── */
 
+// Current-era containers (TCIP/TVCP/TMCP/TCIJ/TCIM/TPCL/TNCP, post the v2.0
+// magic rename) all share the prefix magic(4)+ver(1)+flags(1)+namelen(2)+name
+// EXCEPT TVCP's non-stored (solid multi-file) form, which has no single name.
+// Reads only cleartext header fields — never decompresses a payload, so it's
+// safe to run on any file claiming one of these magics.
+static bool list_current_era(const std::string& path, const std::vector<uint8_t>& buf, size_t file_sz) {
+    namespace fs = std::filesystem;
+    const uint8_t* sig = buf.data();
+    bool is_tcip = memcmp(sig, TCIP_SIG, 4) == 0, is_tcim = memcmp(sig, TCIM_SIG, 4) == 0;
+    bool is_tvcp = memcmp(sig, TVCP_SIG, 4) == 0, is_tmcp = memcmp(sig, TMCP_SIG, 4) == 0;
+    bool is_tcij = memcmp(sig, TCIJ_SIG, 4) == 0, is_tpcl = memcmp(sig, TPCL_SIG, 4) == 0;
+    bool is_tncp = memcmp(sig, TNCP_SIG, 4) == 0;
+    if (!(is_tcip || is_tcim || is_tvcp || is_tmcp || is_tcij || is_tpcl || is_tncp)) return false;
+
+    const char* magic_name = is_tcip ? "TCIP" : is_tcim ? "TCIM" : is_tvcp ? "TVCP" :
+                              is_tmcp ? "TMCP" : is_tcij ? "TCIJ" : is_tpcl ? "TPCL" : "TNCP";
+    fprintf(stdout, "%s%s%s  (%zu B)\n", col(BC), path.c_str(), col(R), file_sz);
+    if (buf.size() < 6) { fprintf(stdout, "  %s: truncated\n", magic_name); return true; }
+    uint8_t ver = buf[4], flags = buf[5];
+
+    if (is_tvcp && !(flags & 0x02)) {
+        // Non-stored solid archive: no single name, has an entry table instead.
+        if (buf.size() < 6 + 12) { fprintf(stdout, "  %s v%u: truncated\n", magic_name, ver); return true; }
+        size_t p = 6;
+        uint32_t nentries = rd_le32(buf.data() + p); p += 4;
+        uint32_t meta_raw = rd_le32(buf.data() + p); p += 4;
+        uint32_t meta_comp = rd_le32(buf.data() + p);
+        fprintf(stdout, "  %s v%u  solid archive  %u file(s)  meta=%u->%u\n",
+                magic_name, ver, nentries, meta_raw, meta_comp);
+        return true;
+    }
+
+    size_t pos = 6;
+    if (pos + 2 > buf.size()) { fprintf(stdout, "  %s v%u: truncated name\n", magic_name, ver); return true; }
+    uint16_t nlen = (uint16_t)buf[pos] | ((uint16_t)buf[pos + 1] << 8); pos += 2;
+    if (nlen > buf.size() || pos > buf.size() - nlen) {
+        fprintf(stdout, "  %s v%u: truncated name\n", magic_name, ver); return true;
+    }
+    std::string fname((const char*)buf.data() + pos, nlen); pos += nlen;
+    fname = fs::path(fname).filename().string();
+    bool stored = (flags & 0x01) != 0 || (is_tvcp && (flags & 0x02));
+
+    if (is_tcip || is_tcim) {
+        if (ver == 2) { // TCIM v2: segmented, parallel-decodable
+            if (pos + 12 > buf.size()) { fprintf(stdout, "  %s v2 %s: truncated\n", magic_name, fname.c_str()); return true; }
+            uint64_t orig_sz = rd_le64(buf.data() + pos); pos += 8;
+            uint32_t nseg = rd_le32(buf.data() + pos);
+            fprintf(stdout, "  %s v2  %s  orig=%llu B  %u segment(s)\n",
+                    magic_name, fname.c_str(), (unsigned long long)orig_sz, nseg);
+            return true;
+        }
+        if (pos + 16 > buf.size()) { fprintf(stdout, "  %s v1 %s: truncated\n", magic_name, fname.c_str()); return true; }
+        uint64_t orig_sz = rd_le64(buf.data() + pos); pos += 8;
+        uint64_t payload_sz = rd_le64(buf.data() + pos);
+        fprintf(stdout, "  %s v1  %s  orig=%llu B  payload=%llu B%s\n",
+                magic_name, fname.c_str(), (unsigned long long)orig_sz,
+                (unsigned long long)payload_sz, stored ? "  [stored-raw]" : "");
+        return true;
+    }
+
+    if (is_tcij) {
+        if (stored) {
+            size_t raw_sz = buf.size() > pos ? buf.size() - pos : 0;
+            fprintf(stdout, "  %s v%u  %s  [stored-raw]  raw=%zu B\n", magic_name, ver, fname.c_str(), raw_sz);
+            return true;
+        }
+        if (ver == 1) {
+            // v1 only: simple 3-section layout (head u32-pair, image u64-pair,
+            // tail u32-pair). v2 interleaves a per-chunk skeleton + separate
+            // packJPG streams instead — too easy to mis-parse for a listing,
+            // so v2 (and anything else) falls through to the shallow report.
+            auto peek_u32pair = [&](uint32_t& raw, uint32_t& comp) -> bool {
+                if (pos + 8 > buf.size()) return false;
+                raw = rd_le32(buf.data() + pos); pos += 4;
+                comp = rd_le32(buf.data() + pos); pos += 4;
+                if (comp > buf.size() || pos > buf.size() - comp) return false;
+                pos += comp; return true;
+            };
+            auto peek_u64pair = [&](uint64_t& raw, uint64_t& comp) -> bool {
+                if (pos + 16 > buf.size()) return false;
+                raw = rd_le64(buf.data() + pos); pos += 8;
+                comp = rd_le64(buf.data() + pos); pos += 8;
+                if (comp > buf.size() || pos > buf.size() - (size_t)comp) return false;
+                pos += comp; return true;
+            };
+            uint32_t head_raw = 0, head_comp = 0, tail_raw = 0, tail_comp = 0;
+            uint64_t img_raw = 0, img_comp = 0;
+            if (peek_u32pair(head_raw, head_comp) && peek_u64pair(img_raw, img_comp) &&
+                peek_u32pair(tail_raw, tail_comp)) {
+                fprintf(stdout, "  %s v1  %s  head=%u->%u  image=%llu->%llu  tail=%u->%u\n",
+                        magic_name, fname.c_str(), head_raw, head_comp,
+                        (unsigned long long)img_raw, (unsigned long long)img_comp, tail_raw, tail_comp);
+                return true;
+            }
+        }
+        // v2+ (packJPG skeleton format) or a truncated v1: shallow report.
+        fprintf(stdout, "  %s v%u  %s  (detailed inspection not implemented for this version)\n",
+                magic_name, ver, fname.c_str());
+        return true;
+    }
+
+    // TMCP / TPCL / TNCP / TVCP-stored: shared shallow report — recognizes the
+    // file and reports what's cheaply knowable (name, version, stored flag,
+    // total size) without decoding format-specific internals.
+    fprintf(stdout, "  %s v%u  %s%s  (detailed inspection not implemented for this backend)\n",
+            magic_name, ver, fname.c_str(), stored ? "  [stored-raw]" : "");
+    return true;
+}
+
 static void list_ppg(const std::string& path) {
     namespace fs = std::filesystem;
     auto buf = read_file(path);
+    size_t file_sz = fs::exists(path) ? (size_t)fs::file_size(path) : buf.size();
+    if (buf.size() >= 6 && list_current_era(path, buf, file_sz)) return;
     if (buf.size() < 5 || memcmp(buf.data(), PPG_SIG, 4) != 0) {
         fprintf(stdout, "%s%s%s: not a PPG file\n", col(RD), path.c_str(), col(R));
         return;
     }
     size_t pos = 4;
     uint8_t version = buf[pos++];
-    size_t file_sz = fs::exists(path) ? (size_t)fs::file_size(path) : buf.size();
 
     fprintf(stdout, "%s%s%s  (%zu B)\n", col(BC), path.c_str(), col(R), file_sz);
 
