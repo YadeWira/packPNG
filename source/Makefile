@@ -56,7 +56,20 @@ SRC        = packpng.cpp
 #     --disable-lzmadec --disable-lzmainfo --disable-scripts --disable-doc \
 #     CC=x86_64-w64-mingw32-gcc CXX=x86_64-w64-mingw32-g++ && make -j4 install
 
-MINGW_CXX   ?= x86_64-w64-mingw32-g++
+# POSIX thread model (not the Debian/mingw-w64 default of win32-threads) —
+# mixing win32-threads and posix-threads objects in one Windows binary links
+# fine but can deadlock or crash at runtime (libstdc++'s internal __gthread
+# accounting silently diverges between TUs compiled under different models).
+# Found via cross-project collaboration: packMP3 hit a real, reproducible
+# hang decoding packJPG-embedded cover art (packJPG has been posix-only
+# since its own v4.0e, for two independent prior bugs of the same class);
+# packJPG independently reproduced the exact mechanism on real Windows
+# (104ms round-trip under posix vs. dead at 90s under win32, 0.09s CPU used
+# — the deadlock signature). Anyone consuming libpackpng-win(-x86).a must
+# ALSO compile their own objects with the matching -posix driver; a posix
+# .a silently absorbed into a win32-model host is indistinguishable from a
+# correct build at link time (see wiki → Library, "Thread model" section).
+MINGW_CXX   ?= x86_64-w64-mingw32-g++-posix
 MINGW_FLAGS  = -std=c++17 -O3 -Wall -Wextra -funroll-loops -fomit-frame-pointer
 XZ_WIN      ?= /tmp/xz-win64
 MINGW_INC    = -I$(XZ_WIN)/include
@@ -73,7 +86,9 @@ WIN_TARGET   = packPNG.exe
 #   - zstd + liblzma static libs + headers under $(MINGW_DEPS)/{lib,include}
 #       zstd:  make -C lib CC=x86_64-w64-mingw32-gcc AR=x86_64-w64-mingw32-ar libzstd.a
 #       xz:    ./configure --host=x86_64-w64-mingw32 --enable-static --disable-shared ...
-#   - mingw libkanzi.a (cmake -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_CXX_COMPILER=...mingw...)
+#   - mingw libkanzi.a: `make -C vendor/kanzi-cpp/src CXX=x86_64-w64-mingw32-g++-posix
+#       CC=x86_64-w64-mingw32-gcc-posix AR=x86_64-w64-mingw32-ar lib` — posix
+#       driver required, see the MINGW_CXX comment above.
 #   - zlib mingw from apt: sudo apt install libz-mingw-w64-dev
 MINGW_DEPS    ?= vendor/mingw-deps
 MINGW_KANZI   ?= $(KANZI_DIR)/build_win/libkanzi.a
@@ -93,8 +108,8 @@ WIN7COMPAT_SRC  = $(WIN7COMPAT_DIR)/synch_shim.c
 # Windows 7 x86 (and any 32-bit Windows). Deps built once with:
 #   - zstd + liblzma: same recipe as MINGW_DEPS but CC/AR = i686-w64-mingw32-*
 #       (copied into vendor/mingw-deps-x86/{lib,include})
-#   - kanzi: `make -C vendor/kanzi-cpp/src CXX=i686-w64-mingw32-g++
-#       CC=i686-w64-mingw32-gcc AR=i686-w64-mingw32-ar
+#   - kanzi: `make -C vendor/kanzi-cpp/src CXX=i686-w64-mingw32-g++-posix
+#       CC=i686-w64-mingw32-gcc-posix AR=i686-w64-mingw32-ar
 #       KANZI_ARCH_FLAGS="-march=i686 -msse2 -mfpmath=sse" lib` (NOT
 #       -march=native — this is the one dep whose upstream Makefile bakes
 #       the arch flag unconditionally; native would encode the BUILD HOST's
@@ -107,7 +122,7 @@ WIN7COMPAT_SRC  = $(WIN7COMPAT_DIR)/synch_shim.c
 #       doesn't find it automatically) → vendor/preflate-rs/lib/win-x86/.
 #   - zlib: from apt (libz-mingw-w64-dev already provides the i686 sysroot's
 #       libz.a — no separate vendoring needed, -lz resolves automatically).
-I686_CXX          ?= i686-w64-mingw32-g++
+I686_CXX          ?= i686-w64-mingw32-g++-posix
 MINGW_DEPS_X86    ?= vendor/mingw-deps-x86
 I686_KANZI        ?= $(KANZI_DIR)/build_win_x86/libkanzi.a
 PREFLATE_LIB_WIN_X86 = $(PREFLATE_DIR)/lib/win-x86/libpreflate_rs_0_7.a

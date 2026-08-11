@@ -69,7 +69,7 @@
 
 /* ─── version ────────────────────────────────────────────────────────────── */
 
-static const char* subversion = "f";  // 2.0f — libpackPNG: packpng_get_max_output_size() + fix error-message stomping on the preflate-recreate cap path
+static const char* subversion = "g";  // 2.0g — Windows builds now use the posix mingw thread-model driver (was win32-threads) — avoids a real deadlock/crash class when mixed with other posix-built libs (e.g. packJPG >=4.0e)
 static const char* author     = "Yade Bravo (YadeWira)";
 // 2.0 LTS — first long-term-support release. The wire format (magics
 // TCIP/TVCP/TMCP/TCIJ/TCIM/TNCP/TPCL and their layouts) is now FROZEN: every
