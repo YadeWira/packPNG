@@ -69,7 +69,7 @@
 
 /* ─── version ────────────────────────────────────────────────────────────── */
 
-static const char* subversion = "h";  // 2.0h — fix `l` (list): recognized only the pre-2.0 legacy magic, so it rejected every file the current version produces as "not a PPG file"
+static const char* subversion = "i";  // 2.0i — fix `l` (list): reported plausible-looking sizes from a truncated file's still-intact header without checking the claimed payload/segment/meta data actually fits — the lister accepted what the decoder would reject
 static const char* author     = "Yade Bravo (YadeWira)";
 // 2.0 LTS — first long-term-support release. The wire format (magics
 // TCIP/TVCP/TMCP/TCIJ/TCIM/TNCP/TPCL and their layouts) is now FROZEN: every
@@ -4744,7 +4744,12 @@ static bool list_current_era(const std::string& path, const std::vector<uint8_t>
         size_t p = 6;
         uint32_t nentries = rd_le32(buf.data() + p); p += 4;
         uint32_t meta_raw = rd_le32(buf.data() + p); p += 4;
-        uint32_t meta_comp = rd_le32(buf.data() + p);
+        uint32_t meta_comp = rd_le32(buf.data() + p); p += 4;
+        if (meta_comp > buf.size() || p > buf.size() - meta_comp) {
+            fprintf(stdout, "  %s v%u: truncated (meta claims %u B, file has %zu B left)\n",
+                    magic_name, ver, meta_comp, buf.size() - p);
+            return true;
+        }
         fprintf(stdout, "  %s v%u  solid archive  %u file(s)  meta=%u->%u\n",
                 magic_name, ver, nentries, meta_raw, meta_comp);
         return true;
@@ -4764,14 +4769,43 @@ static bool list_current_era(const std::string& path, const std::vector<uint8_t>
         if (ver == 2) { // TCIM v2: segmented, parallel-decodable
             if (pos + 12 > buf.size()) { fprintf(stdout, "  %s v2 %s: truncated\n", magic_name, fname.c_str()); return true; }
             uint64_t orig_sz = rd_le64(buf.data() + pos); pos += 8;
-            uint32_t nseg = rd_le32(buf.data() + pos);
+            uint32_t nseg = rd_le32(buf.data() + pos); pos += 4;
+            // Walk the segment table (cheap, no decompression) to confirm every
+            // claimed blob actually fits — same check the decoder makes, so the
+            // lister can't accept what the decoder would reject.
+            if (nseg == 0 || nseg > 1000000u) {
+                fprintf(stdout, "  %s v2  %s: bad segment count %u\n", magic_name, fname.c_str(), nseg);
+                return true;
+            }
+            bool seg_ok = true;
+            for (uint32_t i = 0; i < nseg && seg_ok; i++) {
+                if (pos + 9 > buf.size()) { seg_ok = false; break; }
+                pos += 1; // flag
+                uint64_t bl = rd_le64(buf.data() + pos); pos += 8;
+                if (bl > buf.size() || pos > buf.size() - bl) { seg_ok = false; break; }
+                pos += (size_t)bl;
+            }
+            if (!seg_ok) {
+                fprintf(stdout, "  %s v2  %s: truncated (%u segment(s) claimed, table doesn't fit)\n",
+                        magic_name, fname.c_str(), nseg);
+                return true;
+            }
             fprintf(stdout, "  %s v2  %s  orig=%llu B  %u segment(s)\n",
                     magic_name, fname.c_str(), (unsigned long long)orig_sz, nseg);
             return true;
         }
         if (pos + 16 > buf.size()) { fprintf(stdout, "  %s v1 %s: truncated\n", magic_name, fname.c_str()); return true; }
         uint64_t orig_sz = rd_le64(buf.data() + pos); pos += 8;
-        uint64_t payload_sz = rd_le64(buf.data() + pos);
+        uint64_t payload_sz = rd_le64(buf.data() + pos); pos += 8;
+        // The header can be intact while the payload it claims is truncated
+        // away — don't report sizes as if the file were complete without
+        // checking the claimed payload actually fits (the decoder itself
+        // checks this; the lister must not be more permissive than it).
+        if (payload_sz > buf.size() || pos > buf.size() - payload_sz) {
+            fprintf(stdout, "  %s v1  %s: truncated (payload claims %llu B, file has %zu B left)\n",
+                    magic_name, fname.c_str(), (unsigned long long)payload_sz, buf.size() - pos);
+            return true;
+        }
         fprintf(stdout, "  %s v1  %s  orig=%llu B  payload=%llu B%s\n",
                 magic_name, fname.c_str(), (unsigned long long)orig_sz,
                 (unsigned long long)payload_sz, stored ? "  [stored-raw]" : "");
