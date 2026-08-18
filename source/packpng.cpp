@@ -69,7 +69,7 @@
 
 /* ─── version ────────────────────────────────────────────────────────────── */
 
-static const char* subversion = "i";  // 2.0i — fix `l` (list): reported plausible-looking sizes from a truncated file's still-intact header without checking the claimed payload/segment/meta data actually fits — the lister accepted what the decoder would reject
+static const char* subversion = "j";  // 2.0j — fix `l` (list): TVCP's completeness check stopped at the meta block, leaving the (fully length-declared) pixel-stream and IDAT sections unverified — extended to walk the whole format, matching the decoder
 static const char* author     = "Yade Bravo (YadeWira)";
 // 2.0 LTS — first long-term-support release. The wire format (magics
 // TCIP/TVCP/TMCP/TCIJ/TCIM/TNCP/TPCL and their layouts) is now FROZEN: every
@@ -4740,6 +4740,13 @@ static bool list_current_era(const std::string& path, const std::vector<uint8_t>
 
     if (is_tvcp && !(flags & 0x02)) {
         // Non-stored solid archive: no single name, has an entry table instead.
+        // The whole format is length-declared to the last byte (meta block,
+        // then pixel stream(s), then the IDAT block — nothing undeclared
+        // trails any of it), so unlike a format with a final undeclared
+        // arithmetic-coded stream, a lister CAN fully verify completeness
+        // here without decompressing anything — walk the same headers
+        // decompress_tovycip_archive does, just skipping over compressed
+        // bytes instead of decoding them.
         if (buf.size() < 6 + 12) { fprintf(stdout, "  %s v%u: truncated\n", magic_name, ver); return true; }
         size_t p = 6;
         uint32_t nentries = rd_le32(buf.data() + p); p += 4;
@@ -4750,8 +4757,48 @@ static bool list_current_era(const std::string& path, const std::vector<uint8_t>
                     magic_name, ver, meta_comp, buf.size() - p);
             return true;
         }
-        fprintf(stdout, "  %s v%u  solid archive  %u file(s)  meta=%u->%u\n",
-                magic_name, ver, nentries, meta_raw, meta_comp);
+        p += meta_comp;
+
+        int num_streams = 1;
+        if (ver >= 2) {
+            if (p + 1 > buf.size()) {
+                fprintf(stdout, "  %s v%u: truncated (num_streams)\n", magic_name, ver);
+                return true;
+            }
+            num_streams = buf[p++];
+            if (num_streams < 1 || num_streams > 16) {
+                fprintf(stdout, "  %s v%u: implausible num_streams=%d\n", magic_name, ver, num_streams);
+                return true;
+            }
+        }
+        uint64_t px_comp_total = 0;
+        bool px_ok = true;
+        for (int s = 0; s < num_streams && px_ok; s++) {
+            if (p + 16 > buf.size()) { px_ok = false; break; }
+            p += 8; // raw
+            uint64_t comp = rd_le64(buf.data() + p); p += 8;
+            if (comp > buf.size() || p > buf.size() - comp) { px_ok = false; break; }
+            px_comp_total += comp; p += (size_t)comp;
+        }
+        if (!px_ok) {
+            fprintf(stdout, "  %s v%u  %u file(s): truncated (pixel stream data doesn't fit)\n",
+                    magic_name, ver, nentries);
+            return true;
+        }
+        if (p + 16 > buf.size()) {
+            fprintf(stdout, "  %s v%u  %u file(s): truncated (idat header)\n", magic_name, ver, nentries);
+            return true;
+        }
+        p += 8; // idat raw
+        uint64_t idat_comp = rd_le64(buf.data() + p); p += 8;
+        if (idat_comp > buf.size() || p > buf.size() - idat_comp) {
+            fprintf(stdout, "  %s v%u  %u file(s): truncated (idat claims %llu B, file has %zu B left)\n",
+                    magic_name, ver, nentries, (unsigned long long)idat_comp, buf.size() - p);
+            return true;
+        }
+        fprintf(stdout, "  %s v%u  solid archive  %u file(s)  meta=%u->%u  px=%llu  idat=%llu\n",
+                magic_name, ver, nentries, meta_raw, meta_comp,
+                (unsigned long long)px_comp_total, (unsigned long long)idat_comp);
         return true;
     }
 
