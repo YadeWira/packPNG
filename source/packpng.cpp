@@ -69,7 +69,7 @@
 
 /* ─── version ────────────────────────────────────────────────────────────── */
 
-static const char* subversion = "j";  // 2.0j — fix `l` (list): TVCP's completeness check stopped at the meta block, leaving the (fully length-declared) pixel-stream and IDAT sections unverified — extended to walk the whole format, matching the decoder
+static const char* subversion = "k";  // 2.0k — vendored packJPG updated v4.0e -> v5.0e: fixes a real DoS (a corrupted JNG's embedded JPEG stream could hang the arithmetic decoder forever, ~13-31%+ of single-bit-flip cases in fuzzing); raised pjglib_set_max_output_size from v5.0e's new 256MB default to ~4000MB so legitimate large JNGs aren't newly rejected, while keeping packJPG's absolute-size guard active (0 would disable it, leaving only the always-on blowup-ratio check)
 static const char* author     = "Yade Bravo (YadeWira)";
 // 2.0 LTS — first long-term-support release. The wire format (magics
 // TCIP/TVCP/TMCP/TCIJ/TCIM/TNCP/TPCL and their layouts) is now FROZEN: every
@@ -129,6 +129,7 @@ extern "C" {
                              void* out_dest, int out_type);
     bool pjglib_convert_stream2mem(unsigned char** out_file, unsigned int* out_size,
                                    char* msg);
+    void pjglib_set_max_output_size(unsigned int n);
 }
 // pjg_enc_mem / pjg_dec_mem defined after errormessage/MSG_SIZE below.
 static bool pjg_enc_mem(const std::vector<uint8_t>&, std::vector<uint8_t>&);
@@ -5122,6 +5123,11 @@ static void lib_setup() {
     g_threads_auto = (g_lib_threads == 0);
     g_solid_jobs = num_threads;
     g_solid_dec_jobs = num_threads;
+#if defined(USE_PACKJPG)
+    // See the matching call in main() for why this isn't 0 or packJPG's own
+    // 256MB default.
+    pjglib_set_max_output_size(4000u * 1024u * 1024u);
+#endif
 }
 
 // Unique temp dir for the in-memory wrappers (steady_clock + atomic counter).
@@ -5317,6 +5323,18 @@ int main(int argc, char** argv)
     SetConsoleOutputCP(CP_UTF8);
 #endif
     init_colors();
+#if defined(USE_PACKJPG)
+    // packJPG >=v5.0e defaults max_output_size to 256MB (was unlimited in
+    // <v5.0e) — too small for some legitimate large JNG files. But 0 isn't
+    // the right replacement either: it disables packJPG's absolute-size
+    // guard entirely, leaving only its always-on blowup-ratio check (>500x
+    // input, or >1MB) active — which stops a small file claiming a huge
+    // decode, but not a large file expanding within that ratio (e.g. a
+    // ~100MB crafted .pjg reconstructing to ~50GB). Use the largest value
+    // packJPG's 32-bit API accepts instead: generous enough for any real
+    // JNG's embedded JPEG, while keeping the absolute guard active too.
+    pjglib_set_max_output_size(4000u * 1024u * 1024u);  // ~4000 MiB, near the unsigned-int ceiling
+#endif
     // Legacy env var for filter_sep skip threshold (CLI flags override below).
     if (const char* e = getenv("PACKPNG_NO_FSEP_ABOVE")) g_nofsep_above = (size_t)atoll(e);
     if (argc < 2) { show_help(); return wait_and_return(0); }

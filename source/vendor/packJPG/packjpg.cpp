@@ -466,6 +466,7 @@ static std::filesystem::path safe_path( const char* s )
 #include "aricoder.h"
 #include "pjpgtbl.h"
 #include "dct8x8.h"
+#include "jpegls.h"
 
 #if defined BUILD_DLL // define BUILD_LIB from the compiler options if you want to compile a DLL!
 	#define BUILD_LIB
@@ -590,6 +591,18 @@ INTERN bool unpredict_dc( void );
 INTERN bool check_value_range( void );
 INTERN bool calc_zdst_lists( void );
 INTERN bool pack_pjg( void );
+// Parsed PJG header codes. Filled by pjg_read_header_codes(), shared by the
+// decoder and the lister so both accept exactly the same set of files.
+struct pjg_header_info {
+	unsigned char version;        // version byte (>= 0x14) that ended the header
+	bool          parallel_fmt;   // 0x01 seen: -sfth parallel component streams
+	bool          jpegls;         // 0x03 seen: pixels stored as JXL + template
+	bool          v40b_features;  // 0x02 seen: diagonal DC ctx and later features
+	bool          has_settings;   // 0x00 seen: nois_trs/segm_cnt came from the file
+	unsigned char nois_trs[ 4 ];
+	unsigned char segm_cnt[ 4 ];
+};
+INTERN bool pjg_read_header_codes( pjg_header_info* info );
 INTERN bool unpack_pjg( void );
 
 
@@ -767,10 +780,47 @@ THREAD_LOCAL int            grbs             =    0  ;   // size of garbage
 
 THREAD_LOCAL unsigned int*  rstp             =   NULL;   // restart markers positions in huffdata
 THREAD_LOCAL unsigned int*  scnp             =   NULL;   // scan start positions in huffdata
+// v4.0f: native arithmetic coding (SOF C9/CA). Arithmetic scans are captured
+// VERBATIM into huffdata (FF00 stuffing and FF-Dn restart markers intact),
+// unlike Huffman scans which get destuffed/marker-stripped. This is required:
+// the QM-coder's renormalization reads ahead by up to a couple of bytes, so
+// per-restart/per-scan byte consumption isn't exactly bit-for-bit deterministic
+// the way Huffman's is — only real marker bytes in the stream let the decoder
+// resync exactly, matching real jdarith.c's "unread_marker" convention. rstp[]/
+// scnp[] (repurposed here for the ORIGINAL-read direction, since decode_jpeg's
+// Huffman path never uses them) record exact byte offsets so no marker-scanning
+// is needed at decode time.
+THREAD_LOCAL bool           jpg_arith_coded  = false;  // true if SOF was C9/CA/CB
+// Arithmetic conditioning tables (from DAC segments; T.81 defaults if absent).
+THREAD_LOCAL int            arith_dc_L[4]    = {0,0,0,0};
+THREAD_LOCAL int            arith_dc_U[4]    = {1,1,1,1};
+THREAD_LOCAL int            arith_ac_K[4]    = {5,5,5,5};
+// JPEG-LS (SOF F7) lossless recompression — stores decoded pixels
+// and container template; JXL compression handled in pack_pjg/unpack_pjg.
+THREAD_LOCAL bool           jpg_jpegls         = false;
+// Survives reset_buffers() (unlike jpg_jpegls above) so process_ui() can still
+// tell, after process_file() returns, whether a .pjg decompressed to JPEG-LS —
+// used to rename the default .jpg output to .jls. Cleared per-file in process_ui().
+THREAD_LOCAL bool           jpg_was_jpegls_out = false;
+THREAD_LOCAL JlsFileInfo    jpegls_info;
+THREAD_LOCAL uint8_t*       jpegls_template    = nullptr;
+THREAD_LOCAL size_t         jpegls_template_sz = 0;
+THREAD_LOCAL uint8_t*       jpegls_pixels      = nullptr;
+THREAD_LOCAL size_t         jpegls_pixels_sz   = 0;
+
+
 THREAD_LOCAL int            rstc             =    0  ;   // count of restart markers
 THREAD_LOCAL int            scnc             =    0  ;   // count of scans
 THREAD_LOCAL int            rsti             =    0  ;   // restart interval
-THREAD_LOCAL char           padbit           =    -1 ;   // padbit (for huffman coding)
+THREAD_LOCAL signed char    padbit           =    -1 ;   // padbit (for huffman coding)
+// signed char, not bare char: char's signedness is platform-defined (signed on
+// x86_64, unsigned on AArch64/ARM64). With plain char, `-1` stores as 255 on
+// ARM64, `padbit == -1` never matches, the "still unset" fallback never
+// fires, and 255 flows into pjg_encode_bit() as a "bit" -- model_b's binary
+// context only ever sizes counts[] for symbols 0/1, so this reads/writes far
+// out of bounds. Real bug, not ARM64-specific UB: any input without restart
+// markers (padbit never gets set from the real bitstream) hits it, on any
+// unsigned-char-default platform. Found via ASan under qemu aarch64 emulation.
 THREAD_LOCAL unsigned char* rst_err          =   NULL;   // number of wrong-set RST markers per scan
 
 THREAD_LOCAL unsigned char* zdstdata[4]      = { NULL }; // zero distribution (# of non-zeroes) lists (for higher 7x7 block)
@@ -1028,19 +1078,29 @@ THREAD_LOCAL unsigned char orig_set[ 8 ] = { 0 }; // store array for settings
 	global variables: info about program
 	----------------------------------------------- */
 
-INTERN const unsigned char appversion = 40;
+INTERN const unsigned char appversion = 50;
 INTERN const char*  subversion   = "e";
 INTERN const char*  apptitle     = "packJPG";
 INTERN const char*  appname      = "packjpg";
-[[maybe_unused]] INTERN const char*  versiondate  = "06/03/2026";
-// On-disk PJG format version. The only accepted version byte is 40 (0x28),
-// which covers the ENTIRE v4.0 line: v4.0/v4.0a (no 0x02 sub-marker → diagonal
-// DC stays off, decoded transparently) and v4.0b+ (0x02 marker → diagonal DC
-// on). The 0x02 marker gates features, not format acceptance — see the decode
-// header loop in unpack_pjg(). What is NOT decoded: legacy v3.1d (version byte
-// 31) and the unreleased v4.1 (41) — a different version byte yields a clean
-// "incompatible file" error. Keep an old binary for v3.x/v2.x archives, or
-// re-encode. See README "Format and versioning policy" for rationale.
+[[maybe_unused]] INTERN const char*  versiondate  = "08/18/2026";
+// v5.0 — new LTS baseline, major bump (not a v4.0g bugfix nor a v4.1
+// feature-only release) because three things land together: dropping
+// Windows XP support entirely (sourcelegacy now targets Win7+ x86 /
+// Win7+ x64), the 3-layer decompression-bomb defense (see
+// PJG_MAX_BLOWUP_RATIO / pjg_max_output_size), and JPEG-LS (.jls)
+// recompression support — a genuine new on-disk-adjacent capability,
+// gated behind HAVE_JPEGLS (Linux x64 only; no MinGW builds of
+// libcharls/libjxl exist for Windows/legacy).
+// On-disk PJG format version is UNCHANGED at 40 (0x28) — this is a
+// version/support-policy bump, not a format break. v5.0 files remain
+// byte-compatible with every v4.0b+ decoder for non-JPEG-LS content;
+// JPEG-LS content uses the existing 0x03 sub-marker mechanism (same
+// gate-not-break pattern as the 0x02 diagonal-DC marker introduced in
+// v4.0b). Sub-markers gate features, not format acceptance — see the
+// decode header loop in unpack_pjg(). What is NOT decoded: legacy
+// v3.1d (version byte 31) — a different version byte yields a clean
+// "incompatible file" error. Keep an old binary for v3.x/v2.x
+// archives, or re-encode. See README "Format and versioning policy".
 INTERN const unsigned char format_version_current = 40;
 INTERN const char*  author       = "Yade Bravo";
 #if !defined(BUILD_LIB)
@@ -1051,15 +1111,20 @@ INTERN const char*  jpg_ext      = "jpg";
 #endif
 INTERN const char   pjg_magic[] = { 'J', 'S' };
 
-// Optional decode-output cap (decompression-bomb guard). 0 = unlimited
+// Decode-output cap (decompression-bomb guard). 256 MB default
 // (only the built-in 64 MB per-field limit in pjg_decode_generic applies).
 // When > 0, the decoder refuses to reconstruct a JPEG larger than this many
 // bytes — a malformed .pjg can otherwise expand a tiny input into a huge
-// output (e.g. a multi-MB trailing-garbage blob). Declared unconditionally
-// because merge_jpeg / pjg_decode_generic are core functions present in every
+// compression and is present in upstream packJPG too. Set to 0 to disable
+// (only the built-in 64 MB per-field limit in pjg_decode_generic applies).
 // build; only the public setter/getter below are library-only. Process-wide,
 // set during single-threaded init (same contract as the thread-config knobs).
-INTERN unsigned int pjg_max_output_size = 0;
+INTERN unsigned int pjg_max_output_size = 256 * 1024 * 1024;
+// Blowup-ratio bomb guard: output must not exceed input * 500 + 1 MB.
+// Always active — the amplification vector is inherent to lossless
+// compression and is present in upstream packJPG too.
+#define PJG_MAX_BLOWUP_RATIO  500
+#define PJG_BLOWUP_FLOOR_BYTES 1048576
 
 
 /* -----------------------------------------------
@@ -1105,6 +1170,9 @@ int main( int argc, char** argv )
 		( ( !developer ) && ( (action != A_COMPRESS && action != A_LIST && action != A_STATS) || (!auto_set) || (verify_lv > 1) ) ) ||
 		( ( !developer ) && ( !subcmd_given ) && ( !pipe_on ) ) ) {
 		show_help();
+		#if defined(_WIN32) || defined(WIN32)
+		std::_Exit( -1 );	// see the matching comment at the end of main()
+		#endif
 		return -1;
 	}
 	
@@ -1379,6 +1447,15 @@ int main( int argc, char** argv )
 		if ( acc_list_cnt > 0 ) { if ( prev ) fprintf( msgout, "  " ); fprintf( msgout, "listed: %i PJG",       acc_list_cnt ); }
 		fprintf( msgout, "\n" );
 	}
+	// A -dry run is otherwise indistinguishable from a real one: identical
+	// per-file lines, sizes and ratio, because the codec does all the work
+	// and only the writer is swapped for a MemoryWriter. Without this line
+	// neither a human reading the output nor a script parsing it can tell
+	// whether anything was written. Printed after the compressed/decompressed
+	// counts so it reads as a qualifier on them ("it did the work, and wrote
+	// nothing"). ASCII only — this file avoids non-ASCII on Windows consoles.
+	if ( dry_run )
+		fprintf( msgout, " dry run: no output files were written\n" );
 	if ( ( file_cnt > error_cnt ) && ( verbosity != 0 ) &&
 	 ( acc_jpgsize > 0 || acc_pjgsize > 0 ) ) {
 		// acc_jpgsize in bytes → convert to MB for MB/s
@@ -1435,8 +1512,20 @@ int main( int argc, char** argv )
 		fprintf( msgout, "\n\n< press ENTER >\n" );
 		fgetc( stdin );
 	}
-	
-	
+
+
+	#if defined(_WIN32) || defined(WIN32)
+	// All work is already done and flushed by this point — skip the normal
+	// exit()-triggered cascade of static/thread_local destructors. On mingw
+	// i686 specifically, libjxl's SIMD dispatch teardown (highway-based
+	// runtime CPU-feature selection in enc_group.cc) crashes with a page
+	// fault during that cascade — reproduced identically on plain data,
+	// harmless to correctness (the crash is strictly post-completion), but
+	// ugly and returns the wrong process exit behavior under Wine/Windows.
+	// x86_64 doesn't hit this (native TLS vs. i686's emutls, most likely).
+	std::_Exit( ( error_cnt > 0 ) ? 1 : 0 );
+	#endif
+
 	return ( error_cnt > 0 ) ? 1 : 0;
 }
 #endif
@@ -1790,11 +1879,13 @@ EXPORT int pjglib_get_inter_file_threads( void )
 	----------------------------------------------- */
 
 /* Cap the size (in bytes) of a JPEG the decoder will reconstruct from a .pjg.
-   0 = unlimited (default). When set, decoding a .pjg whose output would
+   256 MB default, 0 = unlimited. When set, decoding a .pjg whose output would
    exceed n bytes fails cleanly (returns false, fills msg) instead of
    producing the oversized output — defends hosts that decode untrusted
    .pjg input against a tiny file expanding into a huge JPEG (e.g. a
-   multi-MB trailing-garbage blob). Process-wide; set during init. */
+   multi-MB trailing-garbage blob). This amplification vector is inherent
+   to lossless compression and is present in upstream packJPG too.
+   Process-wide; set during init. */
 EXPORT void pjglib_set_max_output_size( unsigned int n )
 {
 	pjg_max_output_size = n;
@@ -1970,11 +2061,11 @@ EXPORT bool pjglib_convert_batch( pjglib_batch_io* ops, int n_ops, char* msg )
 /* -----------------------------------------------
 	recursively collect files from a directory
 	----------------------------------------------- */
-static bool is_jpg_or_pjg( const std::filesystem::path& p )
+static bool is_supported_input( const std::filesystem::path& p )
 {
 	auto ext = p.extension().string();
 	for ( auto& ch : ext ) ch = (char)tolower( (unsigned char)ch );
-	return ext == ".jpg" || ext == ".jpeg" || ext == ".pjg";
+	return ext == ".jpg" || ext == ".jpeg" || ext == ".pjg" || ext == ".jls";
 }
 
 static void collect_files_recursive( const std::filesystem::path& dir,
@@ -1984,7 +2075,7 @@ static void collect_files_recursive( const std::filesystem::path& dir,
 	std::string src_root = dir.string();
 	for ( auto& entry : std::filesystem::recursive_directory_iterator( dir,
 	        std::filesystem::directory_options::skip_permission_denied, ec ) ) {
-		if ( entry.is_regular_file( ec ) && is_jpg_or_pjg( entry.path() ) )
+		if ( entry.is_regular_file( ec ) && is_supported_input( entry.path() ) )
 			out.push_back( { entry.path().string(), src_root } );
 	}
 }
@@ -2017,7 +2108,7 @@ INTERN void initialize_options( int argc, char** argv )
 		if ( strcmp(argv[pi], "-") == 0 ) { subcmd_given = true; break; }
 	}
 
-	// First argument can be a subcommand: c, x, mix, list
+	// First argument can be a subcommand: a, x, mix, list, stats
 	if ( argc > 1 ) {
 		const char* subcmd = argv[1];
 		if ( strcmp(subcmd, "a") == 0 ) {
@@ -2113,11 +2204,14 @@ INTERN void initialize_options( int argc, char** argv )
 		else if ( sscanf( (*argv), "-maxout%i", &tmp_val ) == 1 ) {
 			// v4.0e decompression-bomb guard: cap reconstructed-JPEG size, in MB.
 			// Sets the same pjg_max_output_size global as the library's
-			// pjglib_set_max_output_size(); decoding a .pjg whose output would
-			// exceed it then fails cleanly. Default off (0 = unlimited).
-			if ( tmp_val < 1 )    tmp_val = 1;
-			if ( tmp_val > 4095 ) tmp_val = 4095; // keep MB*1MB within unsigned int
-			pjg_max_output_size = (unsigned int) tmp_val * 1024u * 1024u;
+			// pjglib_set_max_output_size(). Default is 256 MB; 0 = unlimited.
+			// Decoding a .pjg whose output would exceed the cap fails cleanly.
+			if ( tmp_val < 0 )    tmp_val = 0;
+			if ( tmp_val > 4095 ) tmp_val = 4095;
+			if ( tmp_val == 0 )
+				pjg_max_output_size = 0;
+			else
+				pjg_max_output_size = (unsigned int) tmp_val * 1024u * 1024u;
 		}
 		else if ( strncmp((*argv), "-od", 3 ) == 0 && strlen(*argv) > 3 ) {
 			// Feature #37: -od<path> sets output directory
@@ -2393,6 +2487,7 @@ INTERN void process_ui( void )
 	// check inside the module branch skip process_file() and still count as error.
 	errorfunction = NULL;
 	errorlevel    = 0;
+	jpg_was_jpegls_out = false;
 	jpgfilesize   = 0;
 	pjgfilesize   = 0;
 
@@ -2533,7 +2628,23 @@ INTERN void process_ui( void )
 			if ( file_exists( jpgfilename ) ) remove( jpgfilename );
 		}
 	}
-	
+
+	// A reconstructed JPEG-LS file was written under the default .jpg name
+	// (filetype==F_PJG always assumes classic JPEG output); rename it to .jls
+	// so the file on disk matches its actual content.
+	if ( !pipe_on && !dry_run && filetype == F_PJG && action == A_COMPRESS &&
+	     jpg_was_jpegls_out && errorlevel < err_tol ) {
+		char* jls_name = (char*) calloc( strlen( jpgfilename ) + 1, sizeof( char ) );
+		strcpy( jls_name, jpgfilename );
+		set_extension( jls_name, "jls" );
+		if ( rename( jpgfilename, jls_name ) == 0 ) {
+			free( jpgfilename );
+			jpgfilename = jls_name;
+		} else {
+			free( jls_name );
+		}
+	}
+
 	end = clock();	
 	
 	// speed and compression ratio calculation
@@ -2758,7 +2869,7 @@ INTERN void show_help( void )
 	fprintf( msgout, " [-dry]   dry run: simulate without writing output files\n" );
 	fprintf( msgout, " [-module] machine-friendly output: OK/ERROR + time only\n" );
 	fprintf( msgout, " [-od<p>] write output files to directory <p>\n" );
-	fprintf( msgout, " [-maxout<MB>] cap reconstructed-JPEG size when decoding (bomb guard)\n" );
+	fprintf( msgout, " [-maxout<MB>] cap reconstructed-JPEG size when decoding (def: 256 MB, 0=unlimited)\n" );
 	fprintf( msgout, " [-p]     proceed on warnings\n" );
 	fprintf( msgout, " [-d]     discard meta-info\n" );
 	#if defined(DEV_BUILD)
@@ -2795,11 +2906,13 @@ INTERN void process_file( void )
 		switch ( action ) {
 			case A_COMPRESS:
 				execute( read_jpeg );
-				execute( decode_jpeg );
-				execute( check_value_range );
-				execute( adapt_icos );
-				execute( predict_dc );
-				execute( calc_zdst_lists );
+				if ( !jpg_jpegls ) {
+					execute( decode_jpeg );
+					execute( check_value_range );
+					execute( adapt_icos );
+					execute( predict_dc );
+					execute( calc_zdst_lists );
+				}
 				execute( pack_pjg );
 				#if !defined(BUILD_LIB)	
 				if ( verify_lv > 0 ) { // verifcation
@@ -2809,9 +2922,11 @@ INTERN void process_file( void )
 					execute( reset_buffers );
 					execute( swap_streams );
 					execute( unpack_pjg );
-					execute( adapt_icos );
-					execute( unpredict_dc );
-					execute( recode_jpeg );
+					if ( !jpg_jpegls ) {
+						execute( adapt_icos );
+						execute( unpredict_dc );
+						execute( recode_jpeg );
+					}
 					execute( merge_jpeg );
 					execute( compare_output );
 					// restore original sizes for correct ratio reporting
@@ -2898,20 +3013,24 @@ INTERN void process_file( void )
 		{
 			case A_COMPRESS:
 				execute( unpack_pjg );
-				execute( adapt_icos );
-				execute( unpredict_dc );
-				execute( recode_jpeg );
+				if ( !jpg_jpegls ) {
+					execute( adapt_icos );
+					execute( unpredict_dc );
+					execute( recode_jpeg );
+				}
 				execute( merge_jpeg );
 				#if !defined(BUILD_LIB)
 				if ( verify_lv > 0 ) { // verify
 					execute( reset_buffers );
 					execute( swap_streams );
 					execute( read_jpeg );
-					execute( decode_jpeg );
-					execute( check_value_range );
-					execute( adapt_icos );
-					execute( predict_dc );
-					execute( calc_zdst_lists );
+					if ( !jpg_jpegls ) {
+						execute( decode_jpeg );
+						execute( check_value_range );
+						execute( adapt_icos );
+						execute( predict_dc );
+						execute( calc_zdst_lists );
+					}
 					// re-encode with the same format as the original PJG
 					bool saved_sfth = sfth_mode;
 					sfth_mode = decoded_from_sfth;
@@ -3272,6 +3391,14 @@ INTERN bool reset_buffers( void )
 	rst_err   = NULL;
 	rstp      = NULL;
 	scnp      = NULL;
+	rstc      = 0;
+	jpg_arith_coded = false;
+	jpg_jpegls = false;
+	if ( jpegls_template != nullptr ) { free( jpegls_template ); jpegls_template = nullptr; }
+	if ( jpegls_pixels   != nullptr ) { free( jpegls_pixels   ); jpegls_pixels   = nullptr; }
+	jpegls_template_sz = 0;
+	jpegls_pixels_sz   = 0;
+	for ( i = 0; i < 4; i++ ) { arith_dc_L[i] = 0; arith_dc_U[i] = 1; arith_ac_K[i] = 5; }
 	
 	// free image arrays
 	for ( cmp = 0; cmp < 4; cmp++ )	{
@@ -3364,6 +3491,49 @@ INTERN bool read_jpeg( void )
 	MemoryWriter* hdrw;
 	MemoryWriter* grbgw;	
 	
+
+	// --- JPEG-LS detection: check SOF F7 marker ---
+	{
+		auto jls_data = str_in->get_data();
+		if ( jpegls_detect( jls_data.data(), jls_data.size() ) ) {
+			char jls_err[256];
+			uint8_t* tpl = nullptr; size_t tpl_sz = 0;
+			uint8_t* pix = nullptr; size_t pix_sz = 0;
+			JlsFileInfo info;
+			if ( !jpegls_parse( jls_data.data(), jls_data.size(),
+			                    info, tpl, tpl_sz, pix, pix_sz,
+			                    jls_err, sizeof(jls_err) ) ) {
+				snprintf( errormessage, MSG_SIZE, "%s", jls_err );
+				errorlevel = 2; return false;
+			}
+			// Serialize recipe into hdrdata
+			uint8_t* recipe = nullptr; size_t recipe_sz = 0;
+			if ( !jpegls_serialize_recipe( info, tpl, tpl_sz,
+			                               recipe, recipe_sz,
+			                               jls_err, sizeof(jls_err) ) ) {
+				snprintf( errormessage, MSG_SIZE, "%s", jls_err );
+				jpegls_free_buffers( tpl, pix );
+				errorlevel = 2; return false;
+			}
+			// Populate global state
+			jpg_jpegls          = true;
+			jpegls_info         = info;
+			jpegls_template     = tpl;
+			jpegls_template_sz  = tpl_sz;
+			jpegls_pixels       = pix;
+			jpegls_pixels_sz    = pix_sz;
+			// Replace hdrdata with serialized recipe
+			if ( hdrdata ) free( hdrdata );
+			hdrdata = recipe;
+			hdrs    = (int) recipe_sz;
+			// hufs stays 0 — JXL blob written in pack_pjg()
+			if ( huffdata ) { free( huffdata ); huffdata = nullptr; }
+			hufs = 0;
+			grbs  = 0;
+			jpgfilesize = (int64_t) jls_data.size();
+			return true;
+		}
+	}
 	
 	// preset count of scans
 	scnc = 0;
@@ -3391,7 +3561,62 @@ INTERN bool read_jpeg( void )
 	
 	// JPEG reader loop
 	while ( true ) {
-		if ( type == 0xDA ) { // if last marker was sos
+		if ( type == 0xDA && jpg_arith_coded ) { // arithmetic scan: capture VERBATIM
+			// (re)alloc scan position array — reused here for the ORIGINAL-read
+			// direction; recode_jpeg repopulates it fresh for the re-encode
+			// direction later, so there's no lifetime conflict (see comment at
+			// jpg_arith_coded's declaration).
+			scnp = ( unsigned int* ) frealloc( scnp, ( scnc + 2 ) * sizeof( int ) );
+			if ( scnp == NULL ) {
+				snprintf( errormessage, MSG_SIZE, MEM_ERRMSG );
+				errorlevel = 2;
+				delete ( hdrw ); delete ( huffw ); free ( segment );
+				return false;
+			}
+			scnp[ scnc ] = huffw->num_bytes_written();
+			while ( true ) {
+				if ( str_in->read_byte(&tmp) == 0 ) break;
+				if ( tmp != 0xFF ) {
+					huffw->write_byte( tmp );
+					continue;
+				}
+				// tmp == 0xFF: peek next byte BEFORE writing anything — if this
+				// turns out to be a real terminating marker, neither byte
+				// belongs to this scan's payload (bug fixed 2026-07-10: writing
+				// the leading 0xFF unconditionally here leaked 1 byte into the
+				// scan per real marker hit, corrupting every scan after the
+				// first by an accumulating +1 offset).
+				if ( str_in->read_byte(&tmp) == 0 ) { huffw->write_byte( 0xFF ); break; }
+				if ( tmp == 0x00 ) {
+					// stuffing — keep both bytes verbatim, the QM-coder destuffs itself
+					huffw->write_byte( 0xFF );
+					huffw->write_byte( 0x00 );
+				}
+				else if ( ( tmp >= 0xD0 ) && ( tmp <= 0xD7 ) ) {
+					// restart marker — keep verbatim, record its exact byte
+					// offset so decode doesn't need to scan for it later
+					huffw->write_byte( 0xFF );
+					huffw->write_byte( tmp );
+					rstp = ( unsigned int* ) frealloc( rstp, ( rstc + 1 ) * sizeof( int ) );
+					if ( rstp == NULL ) {
+						snprintf( errormessage, MSG_SIZE, MEM_ERRMSG );
+						errorlevel = 2;
+						delete ( hdrw ); delete ( huffw ); free ( segment );
+						return false;
+					}
+					rstp[ rstc++ ] = huffw->num_bytes_written();
+				}
+				else {
+					// real marker: this FF + tmp did NOT get written — they
+					// belong to the next header segment
+					scnc++;
+					segment[ 0 ] = 0xFF;
+					segment[ 1 ] = tmp;
+					break;
+				}
+			}
+		}
+		else if ( type == 0xDA ) { // if last marker was sos (Huffman)
 			// switch to huffman data reading mode
 			cpos = 0;
 			crst = 0;
@@ -3399,7 +3624,7 @@ INTERN bool read_jpeg( void )
 				// read byte from imagedata
 				if ( str_in->read_byte(&tmp) == 0 )
 					break;
-					
+
 				// non-0xFF loop
 				if ( tmp != 0xFF ) {
 					crst = 0;
@@ -3409,7 +3634,7 @@ INTERN bool read_jpeg( void )
 							break;
 					}
 				}
-				
+
 				// treatment of 0xFF
 				if ( tmp == 0xFF ) {
 					if ( str_in->read_byte(&tmp) == 0 )
@@ -3457,7 +3682,7 @@ INTERN bool read_jpeg( void )
 								errorlevel = 1;
 								crst = 255;
 							}
-							rst_err[ scnc ] = crst;							
+							rst_err[ scnc ] = crst;
 						}
 						// end of current scan
 						scnc++;
@@ -3495,7 +3720,12 @@ INTERN bool read_jpeg( void )
 		
 		// read segment type
 		type = segment[ 1 ];
-		
+
+		// SOF always precedes the first SOS, so this flag is set before the
+		// scan-reading branch above ever needs it.
+		if ( ( type == 0xC9 ) || ( type == 0xCA ) || ( type == 0xCB ) )
+			jpg_arith_coded = true;
+
 		// if EOI is encountered make a quick exit
 		if ( type == 0xD9 ) {
 			// get pointer for header data & size
@@ -3504,6 +3734,8 @@ INTERN bool read_jpeg( void )
 			// get pointer for huffman data & size
 			huffdata = huffw->get_c_data();
 			hufs     = huffw->num_bytes_written();
+			// final bound for arithmetic scan positions
+			if ( jpg_arith_coded && scnp != NULL ) scnp[ scnc ] = hufs;
 			// everything is done here now
 			break;			
 		}
@@ -3583,6 +3815,24 @@ INTERN bool read_jpeg( void )
 	
 INTERN bool merge_jpeg( void )
 {
+
+	// --- JPEG-LS path: splice template + regenerated entropy ---
+	if ( jpg_jpegls ) {
+		char jls_err[256];
+		uint8_t* recon = nullptr; size_t recon_sz = 0;
+		if ( !jpegls_reconstruct( jpegls_info,
+		                          jpegls_template, jpegls_template_sz,
+		                          jpegls_pixels, jpegls_pixels_sz,
+		                          recon, recon_sz,
+		                          jls_err, sizeof(jls_err) ) ) {
+			snprintf( errormessage, MSG_SIZE, "JPEG-LS reconstruct: %s", jls_err );
+			errorlevel = 2; return false;
+		}
+		str_out->write( recon, recon_sz );
+		jpegls_free_output( recon );
+		return true;
+	}
+
 	unsigned char SOI[ 2 ] = { 0xFF, 0xD8 }; // SOI segment
 	unsigned char EOI[ 2 ] = { 0xFF, 0xD9 }; // EOI segment
 	unsigned char mrk = 0xFF; // marker start
@@ -3599,19 +3849,28 @@ INTERN bool merge_jpeg( void )
 	unsigned int   tmp; // temporary storage variable
 
 
-	// Decompression-bomb guard: if the caller set a max output size, refuse to
-	// reconstruct a JPEG larger than that. The estimate (SOI+headers+huffman+
-	// garbage+EOI) is a lower bound — 0xFF stuffing and restart markers only
-	// add to it — so anything caught here genuinely exceeds the cap. Aborts
-	// before the write loop, so no oversized output is produced.
-	if ( pjg_max_output_size > 0 ) {
-		int64_t est = (int64_t) 4 + hdrs + hufs + grbs; // 4 = SOI + EOI
-		if ( est > (int64_t) pjg_max_output_size ) {
+	// Decompression-bomb guard (pre-decode): two-tier defense.
+	// Tier 1: absolute cap. Tier 2: blowup ratio. The estimate is a
+	// lower bound — 0xFF stuffing and restart markers only add to it.
+	{
+		int64_t est = (int64_t) 4 + hdrs + hufs + grbs;
+		if ( pjg_max_output_size > 0 && est > (int64_t) pjg_max_output_size ) {
 			snprintf( errormessage, MSG_SIZE,
 				"output size limit exceeded: reconstructed JPEG would be at least "
 				"%lld bytes (limit %u)", (long long) est, pjg_max_output_size );
-			errorlevel = 2;
-			return false;
+			errorlevel = 2; return false;
+		}
+		int64_t ratio_limit;
+		if ( pjgfilesize > (int64_t)( INT64_MAX / PJG_MAX_BLOWUP_RATIO ) )
+			ratio_limit = INT64_MAX;
+		else
+			ratio_limit = (int64_t) pjgfilesize * PJG_MAX_BLOWUP_RATIO
+			           + PJG_BLOWUP_FLOOR_BYTES;
+		if ( est > ratio_limit ) {
+			snprintf( errormessage, MSG_SIZE,
+				"blowup ratio exceeded: est %lld B from %lld B input (limit %lld)",
+				(long long) est, (long long) pjgfilesize, (long long) ratio_limit );
+			errorlevel = 2; return false;
 		}
 	}
 
@@ -3639,33 +3898,41 @@ INTERN bool merge_jpeg( void )
 		if ( type != 0xDA ) break;
 		
 		
-		// (re)set corrected rst pos
-		cpos = 0;
-		
-		// write & expand huffman coded image data
-		for ( ipos = scnp[ scan - 1 ]; ipos < scnp[ scan ]; ipos++ ) {
-			// write current byte
-			str_out->write_byte(huffdata[ipos]);
-			// check current byte, stuff if needed
-			if ( huffdata[ ipos ] == 0xFF )
-				str_out->write_byte(stv);
-			// insert restart markers if needed
-			if ( rstp != NULL ) {
-				if ( ipos == rstp[ rpos ] ) {
+		if ( jpg_arith_coded ) {
+			// arithmetic scans already have real FF-Dn restart markers and
+			// FF00 stuffing embedded verbatim (see arith_encode_block_seq et
+			// al. / recode_jpeg) — no re-stuffing, no rstp-based reinsertion.
+			str_out->write( huffdata + scnp[ scan - 1 ], scnp[ scan ] - scnp[ scan - 1 ] );
+		}
+		else {
+			// (re)set corrected rst pos
+			cpos = 0;
+
+			// write & expand huffman coded image data
+			for ( ipos = scnp[ scan - 1 ]; ipos < scnp[ scan ]; ipos++ ) {
+				// write current byte
+				str_out->write_byte(huffdata[ipos]);
+				// check current byte, stuff if needed
+				if ( huffdata[ ipos ] == 0xFF )
+					str_out->write_byte(stv);
+				// insert restart markers if needed
+				if ( rstp != NULL ) {
+					if ( ipos == rstp[ rpos ] ) {
+						rst = 0xD0 + ( cpos % 8 );
+						str_out->write_byte(mrk);
+						str_out->write_byte(rst);
+						rpos++; cpos++;
+					}
+				}
+			}
+			// insert false rst markers at end if needed
+			if ( rst_err != NULL ) {
+				while ( rst_err[ scan - 1 ] > 0 ) {
 					rst = 0xD0 + ( cpos % 8 );
 					str_out->write_byte(mrk);
 					str_out->write_byte(rst);
-					rpos++; cpos++;
+					cpos++;	rst_err[ scan - 1 ]--;
 				}
-			}
-		}
-		// insert false rst markers at end if needed
-		if ( rst_err != NULL ) {
-			while ( rst_err[ scan - 1 ] > 0 ) {
-				rst = 0xD0 + ( cpos % 8 );
-				str_out->write_byte(mrk);
-				str_out->write_byte(rst);
-				cpos++;	rst_err[ scan - 1 ]--;
 			}
 		}
 
@@ -3691,22 +3958,477 @@ INTERN bool merge_jpeg( void )
 	// pjgfilesize is already set by read_pjg() (input PJG size) and must not be overwritten.
 	jpgfilesize = str_out->num_bytes_written();
 
-	// Decompression-bomb guard, exact check on the bytes actually produced.
-	// The entry estimate above is a lower bound (it omits 0xFF stuffing and
-	// restart markers), so this catches outputs that slip just past it. The
-	// per-field cap in pjg_decode_generic already bounds peak memory; this
-	// enforces the precise output-size contract before we hand the buffer back.
-	if ( pjg_max_output_size > 0 &&
-	     (uint64_t) jpgfilesize > (uint64_t) pjg_max_output_size ) {
-		snprintf( errormessage, MSG_SIZE,
-			"output size limit exceeded: reconstructed JPEG is %lld bytes (limit %u)",
-			(long long) jpgfilesize, pjg_max_output_size );
-		errorlevel = 2;
-		return false;
+	// Decompression-bomb guard (exact): two-tier defense.
+	// Tier 1: absolute cap. Tier 2: blowup ratio. The entry estimate
+	// is a lower bound; this catches outputs that slip past it.
+	{
+		if ( pjg_max_output_size > 0 &&
+		     (uint64_t) jpgfilesize > (uint64_t) pjg_max_output_size ) {
+			snprintf( errormessage, MSG_SIZE,
+				"output size limit exceeded: reconstructed JPEG is %lld bytes (limit %u)",
+				(long long) jpgfilesize, pjg_max_output_size );
+			errorlevel = 2; return false;
+		}
+		int64_t ratio_limit;
+		if ( pjgfilesize > (int64_t)( INT64_MAX / PJG_MAX_BLOWUP_RATIO ) )
+			ratio_limit = INT64_MAX;
+		else
+			ratio_limit = (int64_t) pjgfilesize * PJG_MAX_BLOWUP_RATIO
+			           + PJG_BLOWUP_FLOOR_BYTES;
+		if ( (uint64_t) jpgfilesize > (uint64_t) ratio_limit ) {
+			snprintf( errormessage, MSG_SIZE,
+				"blowup ratio exceeded: %lld B from %lld B input (limit %lld)",
+				(long long) jpgfilesize, (long long) pjgfilesize, (long long) ratio_limit );
+			errorlevel = 2; return false;
+		}
 	}
 
 
 	return true;
+}
+
+
+/* -----------------------------------------------
+	arithmetic (QM-coder) coding — T.81 Annex D/F/G
+	native support for SOF C9 (sequential) / CA (progressive), v4.0f
+	----------------------------------------------- */
+
+typedef int64_t AJLONG; // libjpeg's JLONG is `long` (64-bit on LP64); matches its range
+
+#define AV(i,a,b,c,d) (((AJLONG)a<<16)|((AJLONG)c<<8)|((AJLONG)d<<7)|b)
+// Qe probability table (T.81 Table D.3), verbatim from libjpeg-turbo jaricom.c.
+static const AJLONG arith_qe_tab[114] = {
+AV(0,0x5a1d,1,1,1),AV(1,0x2586,14,2,0),AV(2,0x1114,16,3,0),AV(3,0x080b,18,4,0),AV(4,0x03d8,20,5,0),
+AV(5,0x01da,23,6,0),AV(6,0x00e5,25,7,0),AV(7,0x006f,28,8,0),AV(8,0x0036,30,9,0),AV(9,0x001a,33,10,0),
+AV(10,0x000d,35,11,0),AV(11,0x0006,9,12,0),AV(12,0x0003,10,13,0),AV(13,0x0001,12,13,0),AV(14,0x5a7f,15,15,1),
+AV(15,0x3f25,36,16,0),AV(16,0x2cf2,38,17,0),AV(17,0x207c,39,18,0),AV(18,0x17b9,40,19,0),AV(19,0x1182,42,20,0),
+AV(20,0x0cef,43,21,0),AV(21,0x09a1,45,22,0),AV(22,0x072f,46,23,0),AV(23,0x055c,48,24,0),AV(24,0x0406,49,25,0),
+AV(25,0x0303,51,26,0),AV(26,0x0240,52,27,0),AV(27,0x01b1,54,28,0),AV(28,0x0144,56,29,0),AV(29,0x00f5,57,30,0),
+AV(30,0x00b7,59,31,0),AV(31,0x008a,60,32,0),AV(32,0x0068,62,33,0),AV(33,0x004e,63,34,0),AV(34,0x003b,32,35,0),
+AV(35,0x002c,33,9,0),AV(36,0x5ae1,37,37,1),AV(37,0x484c,64,38,0),AV(38,0x3a0d,65,39,0),AV(39,0x2ef1,67,40,0),
+AV(40,0x261f,68,41,0),AV(41,0x1f33,69,42,0),AV(42,0x19a8,70,43,0),AV(43,0x1518,72,44,0),AV(44,0x1177,73,45,0),
+AV(45,0x0e74,74,46,0),AV(46,0x0bfb,75,47,0),AV(47,0x09f8,77,48,0),AV(48,0x0861,78,49,0),AV(49,0x0706,79,50,0),
+AV(50,0x05cd,48,51,0),AV(51,0x04de,50,52,0),AV(52,0x040f,50,53,0),AV(53,0x0363,51,54,0),AV(54,0x02d4,52,55,0),
+AV(55,0x025c,53,56,0),AV(56,0x01f8,54,57,0),AV(57,0x01a4,55,58,0),AV(58,0x0160,56,59,0),AV(59,0x0125,57,60,0),
+AV(60,0x00f6,58,61,0),AV(61,0x00cb,59,62,0),AV(62,0x00ab,61,63,0),AV(63,0x008f,61,32,0),AV(64,0x5b12,65,65,1),
+AV(65,0x4d04,80,66,0),AV(66,0x412c,81,67,0),AV(67,0x37d8,82,68,0),AV(68,0x2fe8,83,69,0),AV(69,0x293c,84,70,0),
+AV(70,0x2379,86,71,0),AV(71,0x1edf,87,72,0),AV(72,0x1aa9,87,73,0),AV(73,0x174e,72,74,0),AV(74,0x1424,72,75,0),
+AV(75,0x119c,74,76,0),AV(76,0x0f6b,74,77,0),AV(77,0x0d51,75,78,0),AV(78,0x0bb6,77,79,0),AV(79,0x0a40,77,48,0),
+AV(80,0x5832,80,81,1),AV(81,0x4d1c,88,82,0),AV(82,0x438e,89,83,0),AV(83,0x3bdd,90,84,0),AV(84,0x34ee,91,85,0),
+AV(85,0x2eae,92,86,0),AV(86,0x299a,93,87,0),AV(87,0x2516,86,71,0),AV(88,0x5570,88,89,1),AV(89,0x4ca9,95,90,0),
+AV(90,0x44d9,96,91,0),AV(91,0x3e22,97,92,0),AV(92,0x3824,99,93,0),AV(93,0x32b4,99,94,0),AV(94,0x2e17,93,86,0),
+AV(95,0x56a8,95,96,1),AV(96,0x4f46,101,97,0),AV(97,0x47e5,102,98,0),AV(98,0x41cf,103,99,0),AV(99,0x3c3d,104,100,0),
+AV(100,0x375e,99,93,0),AV(101,0x5231,105,102,0),AV(102,0x4c0f,106,103,0),AV(103,0x4639,107,104,0),AV(104,0x415e,103,99,0),
+AV(105,0x5627,105,106,1),AV(106,0x50e7,108,107,0),AV(107,0x4b85,109,103,0),AV(108,0x5597,110,109,0),AV(109,0x504f,111,107,0),
+AV(110,0x5a10,110,111,1),AV(111,0x5522,112,109,0),AV(112,0x59eb,112,111,1),AV(113,0x5a1d,113,113,0)
+};
+
+// QM-coder decoder — reads directly from the verbatim-captured huffdata
+// (FF00 stuffing / FF-Dn restart markers intact, see jpg_arith_coded).
+struct QMDecoder {
+	AJLONG c, a; int ct;
+	const unsigned char* p;
+	const unsigned char* end;
+	int unread; // set once a real marker is hit; keeps feeding zero data (T.81 D.2.6)
+	void init( const unsigned char* buf, const unsigned char* bufend ) {
+		p = buf; end = bufend; c = 0; a = 0; ct = -16; unread = 0;
+	}
+	inline int gb() { return ( p < end ) ? *p++ : 0; }
+	int decode( unsigned char* st ) {
+		unsigned char nl, nm; AJLONG qe, temp; int sv, data;
+		while ( a < 0x8000L ) {
+			if ( --ct < 0 ) {
+				if ( unread ) data = 0;
+				else {
+					data = gb();
+					if ( data == 0xFF ) {
+						do data = gb(); while ( data == 0xFF );
+						if ( data == 0 ) data = 0xFF;
+						else { unread = data; data = 0; }
+					}
+				}
+				c = ( c << 8 ) | data;
+				if ( ( ct += 8 ) < 0 ) { if ( ++ct == 0 ) a = 0x8000L; }
+			}
+			a <<= 1;
+		}
+		sv = *st; qe = arith_qe_tab[ sv & 0x7F ];
+		nl = qe & 0xFF; qe >>= 8; nm = qe & 0xFF; qe >>= 8;
+		temp = a - qe; a = temp; temp <<= ct;
+		if ( c >= temp ) {
+			c -= temp;
+			if ( a < qe ) { a = qe; *st = ( sv & 0x80 ) ^ nm; }
+			else { a = qe; *st = ( sv & 0x80 ) ^ nl; sv ^= 0x80; }
+		} else if ( a < 0x8000L ) {
+			if ( a < qe ) { *st = ( sv & 0x80 ) ^ nl; sv ^= 0x80; }
+			else { *st = ( sv & 0x80 ) ^ nm; }
+		}
+		return sv >> 7;
+	}
+};
+
+// per-table statistics + per-component conditioning state (reset at every
+// scan start AND at every restart interval, per T.81 start_pass/process_restart).
+THREAD_LOCAL unsigned char arith_dc_stats[4][64];
+THREAD_LOCAL unsigned char arith_ac_stats[4][256];
+THREAD_LOCAL unsigned char arith_fixed_bin[4]; // index 0 = 113: self-looping, never adapts
+THREAD_LOCAL int           arith_dc_context[4];
+
+INTERN void arith_reset_stats( bool reset_dc, bool reset_ac )
+{
+	int cmp, tbl;
+	if ( reset_dc ) {
+		for ( cmp = 0; cmp < cs_cmpc; cmp++ ) {
+			tbl = cmpnfo[ cs_cmp[ cmp ] ].huffdc;
+			memset( arith_dc_stats[ tbl ], 0, 64 );
+			arith_dc_context[ cs_cmp[ cmp ] ] = 0;
+		}
+	}
+	if ( reset_ac ) {
+		for ( cmp = 0; cmp < cs_cmpc; cmp++ ) {
+			tbl = cmpnfo[ cs_cmp[ cmp ] ].huffac;
+			memset( arith_ac_stats[ tbl ], 0, 256 );
+		}
+	}
+	memset( arith_fixed_bin, 0, 4 );
+	arith_fixed_bin[ 0 ] = 113; // fixed 0.5 probability bin, never adapts (see memory note)
+}
+
+// ---- sequential (SOF C9): DC + AC in one pass, block[] in zigzag/scan order ----
+INTERN void arith_decode_block_seq( QMDecoder& dd, int cmp, int* lastdc, short* block )
+{
+	unsigned char* st; unsigned char* dcst; unsigned char* acst;
+	int sign, k, v, m;
+	int dctbl = cmpnfo[ cmp ].huffdc, actbl = cmpnfo[ cmp ].huffac;
+	dcst = arith_dc_stats[ dctbl ]; acst = arith_ac_stats[ actbl ];
+	memset( block, 0, 64 * sizeof( short ) );
+
+	st = dcst + arith_dc_context[ cmp ];
+	if ( dd.decode( st ) == 0 ) arith_dc_context[ cmp ] = 0;
+	else {
+		sign = dd.decode( st + 1 ); st += 2; st += sign;
+		if ( ( m = dd.decode( st ) ) != 0 ) {
+			st = dcst + 20;
+			while ( dd.decode( st ) ) { m <<= 1; st += 1; }
+		}
+		if ( m < ( ( 1 << arith_dc_L[ dctbl ] ) >> 1 ) ) arith_dc_context[ cmp ] = 0;
+		else if ( m > ( ( 1 << arith_dc_U[ dctbl ] ) >> 1 ) ) arith_dc_context[ cmp ] = 12 + ( sign * 4 );
+		else arith_dc_context[ cmp ] = 4 + ( sign * 4 );
+		v = m; st += 14;
+		while ( m >>= 1 ) if ( dd.decode( st ) ) v |= m;
+		v += 1; if ( sign ) v = -v;
+		*lastdc = ( *lastdc + v ) & 0xffff;
+	}
+	block[ 0 ] = (short) *lastdc;
+
+	for ( k = 1; k <= 63; k++ ) {
+		st = acst + 3 * ( k - 1 );
+		if ( dd.decode( st ) ) break;
+		while ( dd.decode( st + 1 ) == 0 ) { st += 3; k++; if ( k > 63 ) return; }
+		sign = dd.decode( arith_fixed_bin ); st += 2;
+		if ( ( m = dd.decode( st ) ) != 0 ) {
+			if ( dd.decode( st ) ) {
+				m <<= 1;
+				st = acst + ( k <= arith_ac_K[ actbl ] ? 189 : 217 );
+				while ( dd.decode( st ) ) { m <<= 1; st += 1; }
+			}
+		}
+		v = m; st += 14;
+		while ( m >>= 1 ) if ( dd.decode( st ) ) v |= m;
+		v += 1; if ( sign ) v = -v;
+		block[ k ] = (short) v;
+	}
+}
+
+// ---- progressive (SOF CA): DC first/refine, AC first/refine ----
+INTERN void arith_decode_DC_first( QMDecoder& dd, int cmp, int* lastdc, short* block, int Al )
+{
+	unsigned char* st; int dctbl = cmpnfo[ cmp ].huffdc;
+	unsigned char* dcst = arith_dc_stats[ dctbl ];
+	int sign, m, v;
+	st = dcst + arith_dc_context[ cmp ];
+	if ( dd.decode( st ) == 0 ) arith_dc_context[ cmp ] = 0;
+	else {
+		sign = dd.decode( st + 1 ); st += 2; st += sign;
+		if ( ( m = dd.decode( st ) ) != 0 ) {
+			st = dcst + 20;
+			while ( dd.decode( st ) ) { m <<= 1; st += 1; }
+		}
+		if ( m < ( ( 1 << arith_dc_L[ dctbl ] ) >> 1 ) ) arith_dc_context[ cmp ] = 0;
+		else if ( m > ( ( 1 << arith_dc_U[ dctbl ] ) >> 1 ) ) arith_dc_context[ cmp ] = 12 + ( sign * 4 );
+		else arith_dc_context[ cmp ] = 4 + ( sign * 4 );
+		v = m; st += 14;
+		while ( m >>= 1 ) if ( dd.decode( st ) ) v |= m;
+		v += 1; if ( sign ) v = -v;
+		*lastdc = ( *lastdc + v ) & 0xffff;
+	}
+	block[ 0 ] = (short) ( (unsigned) *lastdc << Al );
+}
+INTERN void arith_decode_DC_refine( QMDecoder& dd, short* block, int Al )
+{
+	int p1 = 1 << Al;
+	if ( dd.decode( arith_fixed_bin ) ) block[ 0 ] |= p1;
+}
+INTERN void arith_decode_AC_first( QMDecoder& dd, int cmp, short* block, int Ss, int Se, int Al )
+{
+	int actbl = cmpnfo[ cmp ].huffac;
+	unsigned char* acst = arith_ac_stats[ actbl ];
+	unsigned char* st; int sign, k, v, m;
+	for ( k = Ss; k <= Se; k++ ) {
+		st = acst + 3 * ( k - 1 );
+		if ( dd.decode( st ) ) break;
+		while ( dd.decode( st + 1 ) == 0 ) { st += 3; k++; if ( k > Se ) return; }
+		sign = dd.decode( arith_fixed_bin ); st += 2;
+		if ( ( m = dd.decode( st ) ) != 0 ) {
+			if ( dd.decode( st ) ) {
+				m <<= 1;
+				st = acst + ( k <= arith_ac_K[ actbl ] ? 189 : 217 );
+				while ( dd.decode( st ) ) { m <<= 1; st += 1; }
+			}
+		}
+		v = m; st += 14;
+		while ( m >>= 1 ) if ( dd.decode( st ) ) v |= m;
+		v += 1; if ( sign ) v = -v;
+		block[ k ] = (short) ( (unsigned) v << Al );
+	}
+}
+INTERN void arith_decode_AC_refine( QMDecoder& dd, int cmp, short* block, int Ss, int Se, int Al )
+{
+	int actbl = cmpnfo[ cmp ].huffac;
+	unsigned char* acst = arith_ac_stats[ actbl ];
+	// m1 = -(1<<Al), written to avoid left-shifting a negative value (UB;
+	// found by UBSan fuzzing 2026-07-11) — numerically identical to (-1)<<Al.
+	int p1 = 1 << Al, m1 = -( 1 << Al ), k, kex; unsigned char* st;
+	for ( kex = Se; kex > 0; kex-- ) if ( block[ kex ] ) break;
+	for ( k = Ss; k <= Se; k++ ) {
+		st = acst + 3 * ( k - 1 );
+		if ( k > kex ) { if ( dd.decode( st ) ) break; }
+		for ( ;; ) {
+			short* tc = &block[ k ];
+			if ( *tc ) {
+				if ( dd.decode( st + 2 ) ) { if ( *tc < 0 ) *tc += (short) m1; else *tc += (short) p1; }
+				break;
+			}
+			if ( dd.decode( st + 1 ) ) { *tc = dd.decode( arith_fixed_bin ) ? (short) m1 : (short) p1; break; }
+			st += 3; k++; if ( k > Se ) return;
+		}
+	}
+}
+
+// QM-coder encoder — accumulates bytes (with real FF-Dn restart markers and
+// FF00 stuffing embedded) directly into `out`; a single instance's `out`
+// spans an entire scan (possibly with several restart segments).
+struct QMEncoder {
+	AJLONG c, a; int ct, buffer, sc, zc;
+	std::vector<unsigned char> out;
+	void init() { c = 0; a = 0x10000L; ct = 11; buffer = -1; sc = 0; zc = 0; out.clear(); }
+	void reinit_regs() { c = 0; a = 0x10000L; ct = 11; buffer = -1; sc = 0; zc = 0; } // restart: keep out
+	inline void emit( int v ) { out.push_back( (unsigned char) v ); }
+	void encode( unsigned char* st, int val ) {
+		unsigned char nl, nm; AJLONG qe, temp; int sv = *st;
+		qe = arith_qe_tab[ sv & 0x7F ]; nl = qe & 0xFF; qe >>= 8; nm = qe & 0xFF; qe >>= 8;
+		a -= qe;
+		if ( val != ( sv >> 7 ) ) {
+			if ( a >= qe ) { c += a; a = qe; }
+			*st = ( sv & 0x80 ) ^ nl;
+		} else {
+			if ( a >= 0x8000L ) return;
+			if ( a < qe ) { c += a; a = qe; }
+			*st = ( sv & 0x80 ) ^ nm;
+		}
+		do {
+			a <<= 1; c <<= 1;
+			if ( --ct == 0 ) {
+				temp = c >> 19;
+				if ( temp > 0xFF ) {
+					if ( buffer >= 0 ) {
+						if ( zc ) do emit( 0x00 ); while ( --zc );
+						emit( buffer + 1 ); if ( buffer + 1 == 0xFF ) emit( 0x00 );
+					}
+					zc += sc; sc = 0; buffer = temp & 0xFF;
+				} else if ( temp == 0xFF ) { ++sc; }
+				else {
+					if ( buffer == 0 ) ++zc;
+					else if ( buffer >= 0 ) { if ( zc ) do emit( 0x00 ); while ( --zc ); emit( buffer ); }
+					if ( sc ) { if ( zc ) do emit( 0x00 ); while ( --zc ); do { emit( 0xFF ); emit( 0x00 ); } while ( --sc ); }
+					buffer = temp & 0xFF;
+				}
+				c &= 0x7FFFFL; ct += 8;
+			}
+		} while ( a < 0x8000L );
+	}
+	void finish() {
+		AJLONG temp;
+		if ( ( temp = ( a - 1 + c ) & 0xFFFF0000UL ) < c ) c = temp + 0x8000L; else c = temp;
+		c <<= ct;
+		if ( c & 0xF8000000UL ) {
+			if ( buffer >= 0 ) {
+				if ( zc ) do emit( 0x00 ); while ( --zc );
+				emit( buffer + 1 ); if ( buffer + 1 == 0xFF ) emit( 0x00 );
+			}
+			zc += sc; sc = 0;
+		} else {
+			if ( buffer == 0 ) ++zc;
+			else if ( buffer >= 0 ) { if ( zc ) do emit( 0x00 ); while ( --zc ); emit( buffer ); }
+			if ( sc ) { if ( zc ) do emit( 0x00 ); while ( --zc ); do { emit( 0xFF ); emit( 0x00 ); } while ( --sc ); }
+		}
+		if ( c & 0x7FFF800L ) {
+			if ( zc ) do emit( 0x00 ); while ( --zc );
+			emit( (int)( ( c >> 19 ) & 0xFF ) ); if ( ( ( c >> 19 ) & 0xFF ) == 0xFF ) emit( 0x00 );
+			if ( c & 0x7F800L ) {
+				emit( (int)( ( c >> 11 ) & 0xFF ) ); if ( ( ( c >> 11 ) & 0xFF ) == 0xFF ) emit( 0x00 );
+			}
+		}
+	}
+};
+
+// ---- sequential (SOF C9): DC + AC in one pass, block[] already in colldata's
+// zigzag/scan order (full precision — no external DC diffing needed, this
+// function reads colldata directly and does the diff internally like decode) ----
+INTERN void arith_encode_block_seq( QMEncoder& en, int cmp, int* lastdc, const short* block )
+{
+	unsigned char* st; unsigned char* dcst; unsigned char* acst;
+	int v, v2, m, k, ke;
+	int dctbl = cmpnfo[ cmp ].huffdc, actbl = cmpnfo[ cmp ].huffac;
+	dcst = arith_dc_stats[ dctbl ]; acst = arith_ac_stats[ actbl ];
+
+	st = dcst + arith_dc_context[ cmp ];
+	if ( ( v = block[ 0 ] - *lastdc ) == 0 ) { en.encode( st, 0 ); arith_dc_context[ cmp ] = 0; }
+	else {
+		*lastdc = block[ 0 ]; en.encode( st, 1 );
+		if ( v > 0 ) { en.encode( st + 1, 0 ); st += 2; arith_dc_context[ cmp ] = 4; }
+		else { v = -v; en.encode( st + 1, 1 ); st += 3; arith_dc_context[ cmp ] = 8; }
+		m = 0;
+		if ( v -= 1 ) {
+			en.encode( st, 1 ); m = 1; v2 = v; st = dcst + 20;
+			while ( v2 >>= 1 ) { en.encode( st, 1 ); m <<= 1; st += 1; }
+		}
+		en.encode( st, 0 );
+		if ( m < ( ( 1 << arith_dc_L[ dctbl ] ) >> 1 ) ) arith_dc_context[ cmp ] = 0;
+		else if ( m > ( ( 1 << arith_dc_U[ dctbl ] ) >> 1 ) ) arith_dc_context[ cmp ] += 8;
+		st += 14;
+		while ( m >>= 1 ) en.encode( st, ( m & v ) ? 1 : 0 );
+	}
+
+	for ( ke = 63; ke > 0; ke-- ) if ( block[ ke ] ) break;
+	for ( k = 1; k <= ke; k++ ) {
+		st = acst + 3 * ( k - 1 );
+		en.encode( st, 0 );
+		while ( ( v = block[ k ] ) == 0 ) { en.encode( st + 1, 0 ); st += 3; k++; }
+		en.encode( st + 1, 1 );
+		if ( v > 0 ) en.encode( arith_fixed_bin, 0 ); else { v = -v; en.encode( arith_fixed_bin, 1 ); }
+		st += 2; m = 0;
+		if ( v -= 1 ) {
+			en.encode( st, 1 ); m = 1; v2 = v;
+			if ( v2 >>= 1 ) {
+				en.encode( st, 1 ); m <<= 1;
+				st = acst + ( k <= arith_ac_K[ actbl ] ? 189 : 217 );
+				while ( v2 >>= 1 ) { en.encode( st, 1 ); m <<= 1; st += 1; }
+			}
+		}
+		en.encode( st, 0 ); st += 14;
+		while ( m >>= 1 ) en.encode( st, ( m & v ) ? 1 : 0 );
+	}
+	if ( k <= 63 ) { st = acst + 3 * ( k - 1 ); en.encode( st, 1 ); }
+}
+
+// ---- progressive (SOF CA): DC first/refine, AC first/refine ----
+INTERN void arith_encode_DC_first( QMEncoder& en, int cmp, int* lastdc, int dcval, int Al )
+{
+	unsigned char* st; int dctbl = cmpnfo[ cmp ].huffdc;
+	unsigned char* dcst = arith_dc_stats[ dctbl ];
+	int v, v2, m;
+	int mval = dcval >> Al; // arithmetic right shift, matches Huffman's own `>> cs_sal`
+	st = dcst + arith_dc_context[ cmp ];
+	if ( ( v = mval - *lastdc ) == 0 ) { en.encode( st, 0 ); arith_dc_context[ cmp ] = 0; }
+	else {
+		*lastdc = mval; en.encode( st, 1 );
+		if ( v > 0 ) { en.encode( st + 1, 0 ); st += 2; arith_dc_context[ cmp ] = 4; }
+		else { v = -v; en.encode( st + 1, 1 ); st += 3; arith_dc_context[ cmp ] = 8; }
+		m = 0;
+		if ( v -= 1 ) {
+			en.encode( st, 1 ); m = 1; v2 = v; st = dcst + 20;
+			while ( v2 >>= 1 ) { en.encode( st, 1 ); m <<= 1; st += 1; }
+		}
+		en.encode( st, 0 );
+		if ( m < ( ( 1 << arith_dc_L[ dctbl ] ) >> 1 ) ) arith_dc_context[ cmp ] = 0;
+		else if ( m > ( ( 1 << arith_dc_U[ dctbl ] ) >> 1 ) ) arith_dc_context[ cmp ] += 8;
+		st += 14;
+		while ( m >>= 1 ) en.encode( st, ( m & v ) ? 1 : 0 );
+	}
+}
+INTERN void arith_encode_DC_refine( QMEncoder& en, int dcval, int Al )
+{
+	en.encode( arith_fixed_bin, ( dcval >> Al ) & 1 );
+}
+INTERN void arith_encode_AC_first( QMEncoder& en, int cmp, const short* block, int Ss, int Se, int Al )
+{
+	int actbl = cmpnfo[ cmp ].huffac;
+	unsigned char* acst = arith_ac_stats[ actbl ];
+	unsigned char* st; int v, v2, m, k, ke;
+	for ( ke = Se; ke > 0; ke-- ) {
+		int vv = block[ ke ];
+		if ( vv >= 0 ) { if ( vv >>= Al ) break; } else { vv = -vv; if ( vv >>= Al ) break; }
+	}
+	for ( k = Ss; k <= ke; k++ ) {
+		st = acst + 3 * ( k - 1 );
+		en.encode( st, 0 );
+		for ( ;; ) {
+			int vv = block[ k ];
+			if ( vv >= 0 ) { if ( ( v = vv >> Al ) ) { en.encode( st + 1, 1 ); en.encode( arith_fixed_bin, 0 ); break; } }
+			else { vv = -vv; if ( ( v = vv >> Al ) ) { en.encode( st + 1, 1 ); en.encode( arith_fixed_bin, 1 ); break; } }
+			en.encode( st + 1, 0 ); st += 3; k++;
+		}
+		st += 2; m = 0;
+		if ( v -= 1 ) {
+			en.encode( st, 1 ); m = 1; v2 = v;
+			if ( v2 >>= 1 ) {
+				en.encode( st, 1 ); m <<= 1;
+				st = acst + ( k <= arith_ac_K[ actbl ] ? 189 : 217 );
+				while ( v2 >>= 1 ) { en.encode( st, 1 ); m <<= 1; st += 1; }
+			}
+		}
+		en.encode( st, 0 ); st += 14;
+		while ( m >>= 1 ) en.encode( st, ( m & v ) ? 1 : 0 );
+	}
+	if ( k <= Se ) { st = acst + 3 * ( k - 1 ); en.encode( st, 1 ); }
+}
+INTERN void arith_encode_AC_refine( QMEncoder& en, int cmp, const short* block, int Ss, int Se, int Ah, int Al )
+{
+	int actbl = cmpnfo[ cmp ].huffac;
+	unsigned char* acst = arith_ac_stats[ actbl ];
+	int k, ke, kex, v; unsigned char* st;
+	for ( ke = Se; ke > 0; ke-- ) {
+		int vv = block[ ke ];
+		if ( vv >= 0 ) { if ( vv >> Al ) break; } else { vv = -vv; if ( vv >> Al ) break; }
+	}
+	for ( kex = ke; kex > 0; kex-- ) {
+		int vv = block[ kex ];
+		if ( vv >= 0 ) { if ( vv >> Ah ) break; } else { vv = -vv; if ( vv >> Ah ) break; }
+	}
+	for ( k = Ss; k <= ke; k++ ) {
+		st = acst + 3 * ( k - 1 );
+		if ( k > kex ) en.encode( st, 0 );
+		for ( ;; ) {
+			int vv = block[ k ];
+			if ( vv >= 0 ) {
+				if ( ( v = vv >> Al ) ) {
+					if ( v >> 1 ) en.encode( st + 2, v & 1 );
+					else { en.encode( st + 1, 1 ); en.encode( arith_fixed_bin, 0 ); }
+					break;
+				}
+			} else {
+				vv = -vv;
+				if ( ( v = vv >> Al ) ) {
+					if ( v >> 1 ) en.encode( st + 2, v & 1 );
+					else { en.encode( st + 1, 1 ); en.encode( arith_fixed_bin, 1 ); }
+					break;
+				}
+			}
+			en.encode( st + 1, 0 ); st += 3; k++;
+		}
+	}
+	if ( k <= Se ) { st = acst + 3 * ( k - 1 ); en.encode( st, 1 ); }
 }
 
 
@@ -3716,29 +4438,33 @@ INTERN bool merge_jpeg( void )
 
 INTERN bool decode_jpeg( void )
 {
-	BitReader* huffr; // bitwise reader for image data
-	
+	BitReader* huffr = NULL; // bitwise reader for image data (Huffman only)
+	QMDecoder qmd; // arithmetic decoder state (arithmetic only)
+	int arst_idx = 0; // next unconsumed entry in rstp[] (monotonic across the whole file)
+	bool arith_first_seg = true; // true until the first segment of the CURRENT scan has been inited
+
 	unsigned char  type = 0x00; // type of current marker segment
 	unsigned int   len  = 0; // length of current marker segment
 	unsigned int   hpos = 0; // current position in header
-	
+
 	int lastdc[ 4 ]; // last dc for each component
 	short block[ 64 ]; // store block for coeffs
 	int peobrun; // previous eobrun
 	int eobrun; // run of eobs
 	int rstw; // restart wait counter
-	
+
 	int cmp, bpos, dpos;
 	int mcu, sub, csc;
 	int eob, sta;
-	
-	
-	// open huffman coded image data for input in BitReader
-	huffr = new BitReader( huffdata, hufs );
-	
+
+
+	// open huffman coded image data for input in BitReader (Huffman path only —
+	// arithmetic uses QMDecoder directly against huffdata, see jpg_arith_coded)
+	if ( !jpg_arith_coded ) huffr = new BitReader( huffdata, hufs );
+
 	// preset count of scans
 	scnc = 0;
-	
+
 	// JPEG decompression loop
 	while ( true )
 	{
@@ -3749,20 +4475,23 @@ INTERN bool decode_jpeg( void )
 			len = 2 + B_SHORT( hdrdata[ hpos + 2 ], hdrdata[ hpos + 3 ] );
 			if ( ( type == 0xC4 ) || ( type == 0xDA ) || ( type == 0xDD ) ) {
 				if ( !jpg_parse_jfif( type, len, &( hdrdata[ hpos ] ) ) ) {
-					delete huffr;
+					if ( huffr ) delete huffr;
 					return false;
 				}
 			}
 			hpos += len;
 		}
-		
+
 		// get out if last marker segment type was not SOS
 		if ( type != 0xDA ) break;
-		
-		// check if huffman tables are available
-		for ( csc = 0; csc < cs_cmpc; csc++ ) {
+
+		arith_first_seg = true;
+
+		// check if huffman tables are available (not applicable to arithmetic —
+		// conditioning tables always have T.81 defaults, see arith_dc_L/U/K)
+		for ( csc = 0; csc < cs_cmpc && !jpg_arith_coded; csc++ ) {
 			cmp = cs_cmp[ csc ];
-			if ( ( ( jpegtype == 1 || ( ( cs_cmpc > 1 || cs_to == 0 ) && cs_sah == 0 ) ) && htset[ 0 ][ cmpnfo[cmp].huffdc ] == 0 ) || 
+			if ( ( ( jpegtype == 1 || ( ( cs_cmpc > 1 || cs_to == 0 ) && cs_sah == 0 ) ) && htset[ 0 ][ cmpnfo[cmp].huffdc ] == 0 ) ||
 			   ( jpegtype == 1 && htset[ 1 ][ cmpnfo[cmp].huffdc ] == 0 ) ||
 			   ( cs_cmpc == 1 && cs_to > 0 && cs_sah == 0 && htset[ 1 ][ cmpnfo[cmp].huffac ] == 0 ) ) {
 				snprintf( errormessage, MSG_SIZE, "huffman table missing in scan%i", scnc );
@@ -3801,8 +4530,105 @@ INTERN bool decode_jpeg( void )
 			rstw = rsti;
 			
 			// decoding for interleaved data
-			if ( cs_cmpc > 1 )
-			{				
+			if ( jpg_arith_coded ) {
+				// ---> native arithmetic decoding (v4.0f, SOF C9/CA) <---
+				{
+					// Malformed/adversarial input can make jpg_next_mcupos/mcuposn
+					// (driven by the header's DRI value) fire more restarts than
+					// read_jpeg actually captured FF-Dn markers for — bounds-check
+					// before indexing rstp[] (found by fuzzing 2026-07-11).
+					if ( !arith_first_seg && ( rstp == NULL || arst_idx >= (int) rstc ) ) {
+						snprintf( errormessage, MSG_SIZE, "malformed restart interval in scan%i", scnc );
+						if ( huffr ) delete huffr;
+						errorlevel = 2;
+						return false;
+					}
+					unsigned int seg_start = arith_first_seg ? scnp[ scnc ] : rstp[ arst_idx ];
+					if ( !arith_first_seg ) arst_idx++;
+					qmd.init( huffdata + seg_start, huffdata + scnp[ scnc + 1 ] );
+					arith_first_seg = false;
+					bool reset_dc = ( jpegtype == 1 ) || ( cs_to == 0 && cs_sah == 0 );
+					bool reset_ac = ( jpegtype == 1 ) || ( cs_to > 0 );
+					arith_reset_stats( reset_dc, reset_ac );
+				}
+
+				if ( cs_cmpc > 1 ) {
+					// interleaved: only DC scans can be interleaved (T.81 Annex G)
+					if ( jpegtype == 1 ) {
+						while ( sta == 0 ) {
+							arith_decode_block_seq( qmd, cmp, &lastdc[ cmp ], block );
+							for ( bpos = 0; bpos < 64; bpos++ )
+								colldata[ cmp ][ bpos ][ dpos ] = block[ bpos ];
+							sta = jpg_next_mcupos( &mcu, &cmp, &csc, &sub, &dpos, &rstw );
+						}
+					}
+					else if ( cs_sah == 0 ) {
+						while ( sta == 0 ) {
+							arith_decode_DC_first( qmd, cmp, &lastdc[ cmp ], block, cs_sal );
+							colldata[ cmp ][ 0 ][ dpos ] = block[ 0 ];
+							sta = jpg_next_mcupos( &mcu, &cmp, &csc, &sub, &dpos, &rstw );
+						}
+					}
+					else {
+						while ( sta == 0 ) {
+							block[ 0 ] = colldata[ cmp ][ 0 ][ dpos ];
+							arith_decode_DC_refine( qmd, block, cs_sal );
+							colldata[ cmp ][ 0 ][ dpos ] = block[ 0 ];
+							sta = jpg_next_mcupos( &mcu, &cmp, &csc, &sub, &dpos, &rstw );
+						}
+					}
+				}
+				else {
+					if ( jpegtype == 1 ) {
+						while ( sta == 0 ) {
+							arith_decode_block_seq( qmd, cmp, &lastdc[ cmp ], block );
+							for ( bpos = 0; bpos < 64; bpos++ )
+								colldata[ cmp ][ bpos ][ dpos ] = block[ bpos ];
+							sta = jpg_next_mcuposn( &cmp, &dpos, &rstw );
+						}
+					}
+					else if ( cs_to == 0 ) {
+						if ( cs_sah == 0 ) {
+							while ( sta == 0 ) {
+								arith_decode_DC_first( qmd, cmp, &lastdc[ cmp ], block, cs_sal );
+								colldata[ cmp ][ 0 ][ dpos ] = block[ 0 ];
+								sta = jpg_next_mcuposn( &cmp, &dpos, &rstw );
+							}
+						}
+						else {
+							while ( sta == 0 ) {
+								block[ 0 ] = colldata[ cmp ][ 0 ][ dpos ];
+								arith_decode_DC_refine( qmd, block, cs_sal );
+								colldata[ cmp ][ 0 ][ dpos ] = block[ 0 ];
+								sta = jpg_next_mcuposn( &cmp, &dpos, &rstw );
+							}
+						}
+					}
+					else {
+						if ( cs_sah == 0 ) {
+							while ( sta == 0 ) {
+								memset( block, 0, 64 * sizeof( short ) );
+								arith_decode_AC_first( qmd, cmp, block, cs_from, cs_to, cs_sal );
+								for ( bpos = cs_from; bpos <= cs_to; bpos++ )
+									colldata[ cmp ][ bpos ][ dpos ] = block[ bpos ];
+								sta = jpg_next_mcuposn( &cmp, &dpos, &rstw );
+							}
+						}
+						else {
+							while ( sta == 0 ) {
+								for ( bpos = cs_from; bpos <= cs_to; bpos++ )
+									block[ bpos ] = colldata[ cmp ][ bpos ][ dpos ];
+								arith_decode_AC_refine( qmd, cmp, block, cs_from, cs_to, cs_sal );
+								for ( bpos = cs_from; bpos <= cs_to; bpos++ )
+									colldata[ cmp ][ bpos ][ dpos ] = block[ bpos ];
+								sta = jpg_next_mcuposn( &cmp, &dpos, &rstw );
+							}
+						}
+					}
+				}
+			}
+			else if ( cs_cmpc > 1 )
+			{
 				if ( jpegtype == 1 ) {
 					// ---> sequential interleaved decoding <---
 					while ( sta == 0 ) {
@@ -3811,21 +4637,21 @@ INTERN bool decode_jpeg( void )
 							&(htrees[ 0 ][ cmpnfo[cmp].huffdc ]),
 							&(htrees[ 1 ][ cmpnfo[cmp].huffdc ]),
 							block );
-						
+
 						// check for non optimal coding
 						if ( ( eob > 1 ) && ( block[ eob - 1 ] == 0 ) ) {
 							snprintf( errormessage, MSG_SIZE, "reconstruction of inefficient coding not supported" );
 							errorlevel = 1;
 						}
-						
+
 						// fix dc
 						block[ 0 ] += lastdc[ cmp ];
 						lastdc[ cmp ] = block[ 0 ];
-						
+
 						// copy to colldata
 						for ( bpos = 0; bpos < eob; bpos++ )
 							colldata[ cmp ][ bpos ][ dpos ] = block[ bpos ];
-						
+
 						// check for errors, proceed if no error encountered
 						if ( eob < 0 ) sta = -1;
 						else sta = jpg_next_mcupos( &mcu, &cmp, &csc, &sub, &dpos, &rstw );
@@ -3838,11 +4664,11 @@ INTERN bool decode_jpeg( void )
 						sta = jpg_decode_dc_prg_fs( huffr,
 							&(htrees[ 0 ][ cmpnfo[cmp].huffdc ]),
 							block );
-						
+
 						// fix dc for diff coding
 						colldata[cmp][0][dpos] = block[0] + lastdc[ cmp ];
 						lastdc[ cmp ] = colldata[cmp][0][dpos];
-						
+
 						// bitshift for succesive approximation (cast avoids UB
 						// when the coefficient value is negative — C++17 §8.8)
 						colldata[cmp][0][dpos] = (short)( (unsigned int)colldata[cmp][0][dpos] << cs_sal );
@@ -3854,7 +4680,7 @@ INTERN bool decode_jpeg( void )
 				}
 				else {
 					// ---> progressive interleaved DC decoding <---
-					// ---> succesive approximation later stage <---					
+					// ---> succesive approximation later stage <---
 					while ( sta == 0 ) {
 						// decode next bit
 						sta = jpg_decode_dc_prg_sa( huffr,
@@ -3879,27 +4705,27 @@ INTERN bool decode_jpeg( void )
 							&(htrees[ 0 ][ cmpnfo[cmp].huffdc ]),
 							&(htrees[ 1 ][ cmpnfo[cmp].huffdc ]),
 							block );
-						
+
 						// check for non optimal coding
 						if ( ( eob > 1 ) && ( block[ eob - 1 ] == 0 ) ) {
 							snprintf( errormessage, MSG_SIZE, "reconstruction of inefficient coding not supported" );
 							errorlevel = 1;
 						}
-						
+
 						// fix dc
 						block[ 0 ] += lastdc[ cmp ];
 						lastdc[ cmp ] = block[ 0 ];
-						
+
 						// copy to colldata
 						for ( bpos = 0; bpos < eob; bpos++ )
 							colldata[ cmp ][ bpos ][ dpos ] = block[ bpos ];
-						
+
 						// check for errors, proceed if no error encountered
 						if ( eob < 0 ) sta = -1;
 						else sta = jpg_next_mcuposn( &cmp, &dpos, &rstw );
 					}
 				}
-				else if ( cs_to == 0 ) {					
+				else if ( cs_to == 0 ) {
 					if ( cs_sah == 0 ) {
 						// ---> progressive non interleaved DC decoding <---
 						// ---> succesive approximation first stage <---
@@ -3907,7 +4733,7 @@ INTERN bool decode_jpeg( void )
 							sta = jpg_decode_dc_prg_fs( huffr,
 								&(htrees[ 0 ][ cmpnfo[cmp].huffdc ]),
 								block );
-								
+
 							// fix dc for diff coding
 							colldata[cmp][0][dpos] = block[0] + lastdc[ cmp ];
 							lastdc[ cmp ] = colldata[cmp][0][dpos];
@@ -3947,7 +4773,7 @@ INTERN bool decode_jpeg( void )
 								eob = jpg_decode_ac_prg_fs( huffr,
 									&(htrees[ 1 ][ cmpnfo[cmp].huffac ]),
 									block, &eobrun, cs_from, cs_to );
-								
+
 								if ( eobrun > 0 ) {
 									// check for non optimal coding
 									if ( ( eob == cs_from )  && ( peobrun > 0 ) &&
@@ -3959,16 +4785,16 @@ INTERN bool decode_jpeg( void )
 									peobrun = eobrun;
 									eobrun--;
 								} else peobrun = 0;
-							
+
 								// copy to colldata (UB-safe cast for negative coeffs)
 								for ( bpos = cs_from; bpos < eob; bpos++ )
 									colldata[ cmp ][ bpos ][ dpos ] = (short)( (unsigned int)block[ bpos ] << cs_sal );
 							} else eobrun--;
-							
+
 							// check for errors
 							if ( eob < 0 ) sta = -1;
 							else sta = jpg_skip_eobrun( &cmp, &dpos, &rstw, &eobrun );
-							
+
 							// proceed only if no error encountered
 							if ( sta == 0 )
 								sta = jpg_next_mcuposn( &cmp, &dpos, &rstw );
@@ -3981,13 +4807,13 @@ INTERN bool decode_jpeg( void )
 							// copy from colldata
 							for ( bpos = cs_from; bpos <= cs_to; bpos++ )
 								block[ bpos ] = colldata[ cmp ][ bpos ][ dpos ];
-							
+
 							if ( eobrun == 0 ) {
 								// decode block (long routine)
 								eob = jpg_decode_ac_prg_sa( huffr,
 									&(htrees[ 1 ][ cmpnfo[cmp].huffac ]),
 									block, &eobrun, cs_from, cs_to );
-								
+
 								if ( eobrun > 0 ) {
 									// check for non optimal coding
 									if ( ( eob == cs_from ) && ( peobrun > 0 ) &&
@@ -3996,7 +4822,7 @@ INTERN bool decode_jpeg( void )
 											"reconstruction of inefficient coding not supported" );
 										errorlevel = 1;
 									}
-									
+
 									// store eobrun
 									peobrun = eobrun;
 									eobrun--;
@@ -4008,31 +4834,34 @@ INTERN bool decode_jpeg( void )
 									block, &eobrun, cs_from, cs_to );
 								eobrun--;
 							}
-								
+
 							// copy back to colldata (UB-safe cast for negative coeffs)
 							for ( bpos = cs_from; bpos <= cs_to; bpos++ )
 								colldata[ cmp ][ bpos ][ dpos ] += (short)( (unsigned int)block[ bpos ] << cs_sal );
-							
+
 							// proceed only if no error encountered
 							if ( eob < 0 ) sta = -1;
 							else sta = jpg_next_mcuposn( &cmp, &dpos, &rstw );
 						}
 					}
 				}
-			}			
-			
-			// unpad huffman reader / check padbit
-			if ( padbit != -1 ) {
-				if ( padbit != huffr->unpad( padbit ) ) {
-					snprintf( errormessage, MSG_SIZE, "inconsistent use of padbits" );
-					padbit = 1;
-					errorlevel = 1;
+			}
+
+			// unpad huffman reader / check padbit (Huffman only — arithmetic
+			// has no byte-padding concept, restart resync uses rstp[] instead)
+			if ( !jpg_arith_coded ) {
+				if ( padbit != -1 ) {
+					if ( padbit != huffr->unpad( padbit ) ) {
+						snprintf( errormessage, MSG_SIZE, "inconsistent use of padbits" );
+						padbit = 1;
+						errorlevel = 1;
+					}
+				}
+				else {
+					padbit = huffr->unpad( padbit );
 				}
 			}
-			else {
-				padbit = huffr->unpad( padbit );
-			}
-			
+
 			// evaluate status
 			if ( sta == -1 ) { // status -1 means error
 				// Entropy decode errors (errorlevel=2) indicate a malformed Huffman
@@ -4044,7 +4873,7 @@ INTERN bool decode_jpeg( void )
 				snprintf( errormessage, MSG_SIZE,
 					"decode error in scan%i / mcu%i — malformed JPEG bitstream (verify with: djpeg -strict)",
 					scnc, ( cs_cmpc > 1 ) ? mcu : dpos );
-				delete huffr;
+				if ( huffr ) delete huffr;
 				errorlevel = 2;
 				return false;
 			}
@@ -4056,22 +4885,23 @@ INTERN bool decode_jpeg( void )
 		}
 	}
 	
-	// check for missing data
-	if ( huffr->peof() > 0 ) {
-		snprintf( errormessage, MSG_SIZE, "coded image data truncated / too short" );
-		errorlevel = 1;
+	if ( !jpg_arith_coded ) {
+		// check for missing data
+		if ( huffr->peof() > 0 ) {
+			snprintf( errormessage, MSG_SIZE, "coded image data truncated / too short" );
+			errorlevel = 1;
+		}
+
+		// check for surplus data
+		if ( !huffr->eof()) {
+			snprintf( errormessage, MSG_SIZE, "surplus data found after coded image data" );
+			errorlevel = 1;
+		}
+
+		// clean up
+		delete( huffr );
 	}
-	
-	// check for surplus data
-	if ( !huffr->eof()) {
-		snprintf( errormessage, MSG_SIZE, "surplus data found after coded image data" );
-		errorlevel = 1;
-	}
-	
-	// clean up
-	delete( huffr );
-	
-	
+
 	return true;
 }
 
@@ -4082,34 +4912,39 @@ INTERN bool decode_jpeg( void )
 
 INTERN bool recode_jpeg( void )
 {
-	BitWriter*  huffw; // bitwise writer for image data
-	
+	BitWriter*  huffw = NULL; // bitwise writer for image data (Huffman only)
+	QMEncoder qme; // arithmetic encoder state (arithmetic only) — one instance,
+	               // `out` accumulates the WHOLE file's scans + restart markers
+	int restart_num = 0; // cycles 0-7 within the current scan (arithmetic only)
+
 	unsigned char  type = 0x00; // type of current marker segment
 	unsigned int   len  = 0; // length of current marker segment
 	unsigned int   hpos = 0; // current position in header
-		
+
 	int lastdc[ 4 ]; // last dc for each component0
 	short block[ 64 ]; // store block for coeffs
 	int eobrun; // run of eobs
 	int rstw; // restart wait counter
-	
+
 	int cmp, bpos, dpos;
 	int mcu, sub, csc;
 	int eob, sta;
 	int tmp;
-	
-	
-	// open huffman coded image data in BitWriter
+
+
+	// open huffman coded image data in BitWriter (Huffman only — arithmetic
+	// uses QMEncoder directly, see jpg_arith_coded)
 	// Opt: pre-reserve hufs bytes to avoid reallocs — output will be close to input size.
-	huffw = new BitWriter(padbit, hufs);
-	
+	if ( jpg_arith_coded ) qme.init();
+	else huffw = new BitWriter(padbit, hufs);
+
 	// init storage writer
 	std::vector<std::uint8_t> storw; // Storage for correction bits.
-	
+
 	// preset count of scans and restarts
 	scnc = 0;
 	rstc = 0;
-	
+
 	// JPEG decompression loop
 	while ( true )
 	{
@@ -4127,13 +4962,13 @@ INTERN bool recode_jpeg( void )
 			else {
 				hpos += len;
 				continue;
-			}			
+			}
 		}
-		
+
 		// get out if last marker segment type was not SOS
 		if ( type != 0xDA ) break;
-		
-		
+
+
 		// (re)alloc scan positons array
 		if ( scnp == NULL ) scnp = ( unsigned int* ) calloc( scnc + 2, sizeof( int ) );
 		else scnp = ( unsigned int* ) frealloc( scnp, ( scnc + 2 ) * sizeof( int ) );
@@ -4142,9 +4977,11 @@ INTERN bool recode_jpeg( void )
 			errorlevel = 2;
 			return false;
 		}
-		
-		// (re)alloc restart marker positons array if needed
-		if ( rsti > 0 ) {
+
+		// (re)alloc restart marker positons array if needed (Huffman only —
+		// arithmetic's markers are embedded directly in qme.out, no separate
+		// position table needed; merge_jpeg copies it verbatim)
+		if ( !jpg_arith_coded && rsti > 0 ) {
 			tmp = rstc + ( ( cs_cmpc > 1 ) ?
 				( mcuc / rsti ) : ( cmpnfo[ cs_cmp[ 0 ] ].bc / rsti ) );
 			if ( rstp == NULL ) rstp = ( unsigned int* ) calloc( tmp + 1, sizeof( int ) );
@@ -4154,18 +4991,19 @@ INTERN bool recode_jpeg( void )
 				errorlevel = 2;
 				return false;
 			}
-		}		
-		
+		}
+
 		// intial variables set for encoding
 		cmp  = cs_cmp[ 0 ];
 		csc  = 0;
 		mcu  = 0;
 		sub  = 0;
 		dpos = 0;
-		
+		restart_num = 0;
+
 		// store scan position
-		scnp[ scnc ] = huffw->num_bytes_written();
-		
+		scnp[ scnc ] = jpg_arith_coded ? (unsigned int) qme.out.size() : huffw->num_bytes_written();
+
 		// JPEG imagedata encoding routines
 		while ( true )
 		{
@@ -4174,26 +5012,121 @@ INTERN bool recode_jpeg( void )
 			lastdc[ 1 ] = 0;
 			lastdc[ 2 ] = 0;
 			lastdc[ 3 ] = 0;
-			
+
 			// (re)set status
 			sta = 0;
-			
+
 			// (re)set eobrun
 			eobrun = 0;
+
+			// arithmetic: fresh registers + conditioning-table resets every
+			// restart interval, mirroring decode_jpeg exactly (T.81 start_pass /
+			// process_restart both do this — see arith_reset_stats)
+			if ( jpg_arith_coded ) {
+				qme.reinit_regs();
+				bool reset_dc = ( jpegtype == 1 ) || ( cs_to == 0 && cs_sah == 0 );
+				bool reset_ac = ( jpegtype == 1 ) || ( cs_to > 0 );
+				arith_reset_stats( reset_dc, reset_ac );
+			}
 			
 			// (re)set rst wait counter
 			rstw = rsti;
-			
+
 			// encoding for interleaved data
+			if ( jpg_arith_coded ) {
+				// ---> native arithmetic encoding (v4.0f, SOF C9/CA) <---
+				if ( cs_cmpc > 1 ) {
+					// interleaved: only DC scans can be interleaved (T.81 Annex G)
+					if ( jpegtype == 1 ) {
+						while ( sta == 0 ) {
+							for ( bpos = 0; bpos < 64; bpos++ ) block[ bpos ] = colldata[ cmp ][ bpos ][ dpos ];
+							arith_encode_block_seq( qme, cmp, &lastdc[ cmp ], block );
+							sta = jpg_next_mcupos( &mcu, &cmp, &csc, &sub, &dpos, &rstw );
+						}
+					}
+					else if ( cs_sah == 0 ) {
+						while ( sta == 0 ) {
+							arith_encode_DC_first( qme, cmp, &lastdc[ cmp ], colldata[ cmp ][ 0 ][ dpos ], cs_sal );
+							sta = jpg_next_mcupos( &mcu, &cmp, &csc, &sub, &dpos, &rstw );
+						}
+					}
+					else {
+						while ( sta == 0 ) {
+							arith_encode_DC_refine( qme, colldata[ cmp ][ 0 ][ dpos ], cs_sal );
+							sta = jpg_next_mcupos( &mcu, &cmp, &csc, &sub, &dpos, &rstw );
+						}
+					}
+				}
+				else {
+					if ( jpegtype == 1 ) {
+						while ( sta == 0 ) {
+							for ( bpos = 0; bpos < 64; bpos++ ) block[ bpos ] = colldata[ cmp ][ bpos ][ dpos ];
+							arith_encode_block_seq( qme, cmp, &lastdc[ cmp ], block );
+							sta = jpg_next_mcuposn( &cmp, &dpos, &rstw );
+						}
+					}
+					else if ( cs_to == 0 ) {
+						if ( cs_sah == 0 ) {
+							while ( sta == 0 ) {
+								arith_encode_DC_first( qme, cmp, &lastdc[ cmp ], colldata[ cmp ][ 0 ][ dpos ], cs_sal );
+								sta = jpg_next_mcuposn( &cmp, &dpos, &rstw );
+							}
+						}
+						else {
+							while ( sta == 0 ) {
+								arith_encode_DC_refine( qme, colldata[ cmp ][ 0 ][ dpos ], cs_sal );
+								sta = jpg_next_mcuposn( &cmp, &dpos, &rstw );
+							}
+						}
+					}
+					else {
+						if ( cs_sah == 0 ) {
+							while ( sta == 0 ) {
+								for ( bpos = cs_from; bpos <= cs_to; bpos++ ) block[ bpos ] = colldata[ cmp ][ bpos ][ dpos ];
+								arith_encode_AC_first( qme, cmp, block, cs_from, cs_to, cs_sal );
+								sta = jpg_next_mcuposn( &cmp, &dpos, &rstw );
+							}
+						}
+						else {
+							while ( sta == 0 ) {
+								for ( bpos = cs_from; bpos <= cs_to; bpos++ ) block[ bpos ] = colldata[ cmp ][ bpos ][ dpos ];
+								arith_encode_AC_refine( qme, cmp, block, cs_from, cs_to, cs_sah, cs_sal );
+								sta = jpg_next_mcuposn( &cmp, &dpos, &rstw );
+							}
+						}
+					}
+				}
+
+				// pad — no-op for arithmetic (see below); handle restart/status directly
+				if ( sta == -1 ) {
+					snprintf( errormessage, MSG_SIZE, "encode error in scan%i / mcu%i",
+						scnc, ( cs_cmpc > 1 ) ? mcu : dpos );
+					errorlevel = 2;
+					return false;
+				}
+				else if ( sta == 2 ) {
+					qme.finish();
+					scnc++;
+					break;
+				}
+				else if ( sta == 1 ) {
+					qme.finish();
+					qme.out.push_back( 0xFF );
+					qme.out.push_back( (unsigned char)( 0xD0 + ( restart_num & 7 ) ) );
+					restart_num++;
+				}
+				continue; // skip the Huffman pad/status block below entirely
+			}
+
 			if ( cs_cmpc > 1 )
-			{				
+			{
 				if ( jpegtype == 1 ) {
 					// ---> sequential interleaved encoding <---
 					while ( sta == 0 ) {
 						// copy from colldata
 						for ( bpos = 0; bpos < 64; bpos++ )
 							block[ bpos ] = colldata[ cmp ][ bpos ][ dpos ];
-						
+
 						// diff coding for dc
 						block[ 0 ] -= lastdc[ cmp ];
 						lastdc[ cmp ] = colldata[ cmp ][ 0 ][ dpos ];
@@ -4382,13 +5315,27 @@ INTERN bool recode_jpeg( void )
 	}
 	
 	// get data into huffdata
-	huffdata = huffw->get_c_bytes();
-	hufs = huffw->num_bytes_written();	
-	delete huffw;
-	
+	if ( jpg_arith_coded ) {
+		// arithmetic scans already have real FF-Dn restart markers embedded in
+		// qme.out (see arith_encode_block_seq et al.) — no rstp[] needed, unlike
+		// Huffman's marker-stripped convention; merge_jpeg copies this verbatim.
+		hufs = (int) qme.out.size();
+		huffdata = (unsigned char*) malloc( hufs > 0 ? hufs : 1 );
+		if ( huffdata == NULL ) {
+			snprintf( errormessage, MSG_SIZE, MEM_ERRMSG );
+			errorlevel = 2;
+			return false;
+		}
+		memcpy( huffdata, qme.out.data(), hufs );
+	} else {
+		huffdata = huffw->get_c_bytes();
+		hufs = huffw->num_bytes_written();
+		delete huffw;
+	}
+
 	// store last scan & restart positions
 	scnp[ scnc ] = hufs;
-	if ( rstp != NULL )
+	if ( !jpg_arith_coded && rstp != NULL )
 		rstp[ rstc ] = hufs;
 	
 	
@@ -4550,6 +5497,49 @@ INTERN bool calc_zdst_lists( void )
 	
 INTERN bool pack_pjg( void )
 {
+
+	// --- JPEG-LS path: serialize JXL pixels directly ---
+	if ( jpg_jpegls ) {
+		char jls_err[256];
+		uint8_t* jxl = nullptr; size_t jxl_sz = 0;
+		if ( !jpegls_compress_jxl( jpegls_pixels, jpegls_pixels_sz,
+		                            jpegls_info.width, jpegls_info.height,
+		                            jpegls_info.bits_per_sample,
+		                            jpegls_info.component_count,
+		                            jxl, jxl_sz, jls_err, sizeof(jls_err) ) ) {
+			snprintf( errormessage, MSG_SIZE, "JPEG-LS JXL encode: %s", jls_err );
+			errorlevel = 2; return false;
+		}
+		// Store JXL blob in huffdata
+		if ( huffdata ) free( huffdata );
+		huffdata = jxl;
+		hufs     = (int) jxl_sz;
+
+		// Write PJG file: magic + markers + version + recipe + JXL
+			// Write PJG file: magic ("JS") + markers + version + recipe + JXL
+			str_out->write( reinterpret_cast<const unsigned char*>(pjg_magic), 2 );
+		str_out->write_byte( 0x02 ); // v4.0b features
+		str_out->write_byte( 0x03 ); // JPEG-LS marker
+		str_out->write_byte( format_version_current );
+
+		// Recipe (hdrdata)
+		uint32_t rsz = (uint32_t) hdrs;
+		uint8_t rle[4] = { (uint8_t)rsz, (uint8_t)(rsz>>8),
+		                   (uint8_t)(rsz>>16), (uint8_t)(rsz>>24) };
+		str_out->write( rle, 4 );
+		str_out->write( hdrdata, hdrs );
+
+		// JXL blob (huffdata)
+		uint32_t jsz = (uint32_t) hufs;
+		uint8_t jle[4] = { (uint8_t)jsz, (uint8_t)(jsz>>8),
+		                   (uint8_t)(jsz>>16), (uint8_t)(jsz>>24) };
+		str_out->write( jle, 4 );
+		str_out->write( huffdata, hufs );
+
+			pjgfilesize = (int64_t) str_out->num_bytes_written();
+		return true;
+	}
+
 	unsigned char hcode;
 	int cmp;
 	#if defined(DEV_INFOS)
@@ -4578,6 +5568,7 @@ INTERN bool pack_pjg( void )
 		// 0x01 = sfth parallel format, 0x02 = v4.0b features (diagonal DC ctx).
 		str_out->write_byte( 0x01 );
 		str_out->write_byte( 0x02 );
+		if ( jpg_jpegls ) str_out->write_byte( 0x03 );
 		hcode = format_version_current;
 		str_out->write_byte( hcode );
 
@@ -4783,6 +5774,81 @@ INTERN bool pack_pjg( void )
 	unpacks compressed pjg to colldata
 	----------------------------------------------- */
 	
+/* -----------------------------------------------
+	Shared PJG header-code reader.
+
+	Both the decoder (unpack_pjg) and the lister (list_pjg) go through this,
+	deliberately: the lister used to have its own, looser walk over the
+	same bytes — it ignored every read() return, so a truncated .pjg produced
+	an invented version number reported as a valid file ("1 ok, 0 errors")
+	while the decoder rejected the same bytes. Two validations that must agree
+	are two validations that eventually will not; the fix is one validation
+	with two callers, not a second one kept in sync by hand.
+
+	Reads header codes until the version byte, filling *info. On any failure
+	sets errormessage/errorlevel and returns false, so a caller can surface
+	the decoder's own diagnostic verbatim.
+	----------------------------------------------- */
+INTERN bool pjg_read_header_codes( pjg_header_info* info )
+{
+	unsigned char hcode;
+
+	memset( info, 0, sizeof( *info ) );
+
+	while ( true ) {
+		if ( !str_in->read_byte( &hcode ) ) {
+			snprintf( errormessage, MSG_SIZE, "unexpected end of file in PJG header" );
+			errorlevel = 2;
+			return false;
+		}
+		if ( hcode == 0x00 ) {
+			// compression settings stored in the file
+			if ( str_in->read( info->nois_trs, 4 ) != 4 ||
+			     str_in->read( info->segm_cnt, 4 ) != 4 ) {
+				snprintf( errormessage, MSG_SIZE, "unexpected end of file in PJG settings block" );
+				errorlevel = 2;
+				return false;
+			}
+			info->has_settings = true;
+		}
+		else if ( hcode == 0x01 ) {
+			// -sfth parallel format: component streams stored independently
+			info->parallel_fmt = true;
+		}
+		else if ( hcode == 0x03 ) {
+			// JPEG-LS sub-marker: file stores pixels as JXL + container template.
+			// The recipe is in hdrdata, the JXL blob is in huffdata.
+			info->jpegls = true;
+		}
+		else if ( hcode == 0x02 ) {
+			// v4.0b sub-marker: file uses diagonal DC ctx (and any future v4.0b
+			// features). Files without this marker (v4.0a or older) decode with
+			// pjg_use_diag_dc_now stuck at false → backward-compatible.
+			info->v40b_features = true;
+		}
+		else if ( hcode >= 0x14 ) {
+			// v4.0b accepts version byte 0x28 (40) — both files generated by
+			// v4.0/v4.0a (without 0x02 sub-marker) and v4.0b (with 0x02 marker).
+			// The marker controls feature gating, not format acceptance.
+			if ( hcode != format_version_current ) {
+				snprintf( errormessage, MSG_SIZE,
+					"incompatible file (version byte 0x%02x); this build accepts 0x%02x.",
+					hcode, format_version_current );
+				errorlevel = 2;
+				return false;
+			}
+			info->version = hcode;
+			return true;
+		}
+		else {
+			snprintf( errormessage, MSG_SIZE, "unknown header code, use newer version of %s", appname );
+			errorlevel = 2;
+			return false;
+		}
+	}
+}
+
+
 INTERN bool unpack_pjg( void )
 {
 	unsigned char hcode;
@@ -4796,52 +5862,91 @@ INTERN bool unpack_pjg( void )
 	bool v40b_features    = false; // local flag tracking 0x02 sub-marker presence
 	
 	
-	// check header codes ( maybe position in other function ? )
-	while( true ) {
-		if ( !str_in->read_byte(&hcode) ) {
-			snprintf( errormessage, MSG_SIZE, "unexpected end of file in PJG header" );
-			errorlevel = 2;
-			return false;
-		}
-		if ( hcode == 0x00 ) {
-			// retrieve compression settings from file
-			str_in->read( nois_trs, 4 );
-			str_in->read( segm_cnt, 4 );
-			auto_set = false;
-		}
-		else if ( hcode == 0x01 ) {
-			// -sfth parallel format: component streams stored independently
-			parallel_fmt = true;
-			decoded_from_sfth = true;
-		}
-		else if ( hcode == 0x02 ) {
-			// v4.0b sub-marker: file uses diagonal DC ctx (and any future v4.0b
-			// features). Files without this marker (v4.0a or older) decode with
-			// pjg_use_diag_dc_now stuck at false → backward-compatible.
-			v40b_features = true;
-		}
-		else if ( hcode >= 0x14 ) {
-			// v4.0b accepts version byte 0x28 (40) — both files generated by
-			// v4.0/v4.0a (without 0x02 sub-marker) and v4.0b (with 0x02 marker).
-			// The marker controls feature gating, not format acceptance.
-			if ( hcode != format_version_current ) {
-				snprintf( errormessage, MSG_SIZE,
-					"incompatible file (version byte 0x%02x); this build accepts 0x%02x.",
-					hcode, format_version_current );
-				errorlevel = 2;
-				return false;
-			}
-			format_version_read = hcode;
-			break;
-		}
-		else {
-			snprintf( errormessage, MSG_SIZE, "unknown header code, use newer version of %s", appname );
-			errorlevel = 2;
-			return false;
-		}
+	// check header codes
+	pjg_header_info hdr;
+	if ( !pjg_read_header_codes( &hdr ) ) return false;
+	hcode              = hdr.version;
+	parallel_fmt       = hdr.parallel_fmt;
+	decoded_from_sfth  = hdr.parallel_fmt;
+	jpg_jpegls         = hdr.jpegls;
+	if ( hdr.jpegls ) jpg_was_jpegls_out = true;
+	v40b_features      = hdr.v40b_features;
+	format_version_read = hdr.version;
+	if ( hdr.has_settings ) {
+		memcpy( nois_trs, hdr.nois_trs, 4 );
+		memcpy( segm_cnt, hdr.segm_cnt, 4 );
+		auto_set = false;
 	}
 	
 	
+
+	// --- JPEG-LS path: read raw recipe + JXL blob ---
+	if ( jpg_jpegls ) {
+		// Read recipe size + data -> hdrdata
+		uint8_t rle[4];
+		if ( !str_in->read( rle, 4 ) ) {
+			snprintf( errormessage, MSG_SIZE, "JPEG-LS: truncated recipe size" );
+			errorlevel = 2; return false;
+		}
+		uint32_t rsz = rle[0] | ((uint32_t)rle[1]<<8) | ((uint32_t)rle[2]<<16) | ((uint32_t)rle[3]<<24);
+		if ( hdrdata ) free( hdrdata );
+		hdrdata = (unsigned char*) malloc( rsz );
+		if ( !hdrdata ) {
+			snprintf( errormessage, MSG_SIZE, "JPEG-LS: OOM recipe (%u B)", rsz );
+			errorlevel = 2; return false;
+		}
+		if ( !str_in->read( hdrdata, rsz ) ) {
+			snprintf( errormessage, MSG_SIZE, "JPEG-LS: truncated recipe data" );
+			errorlevel = 2; return false;
+		}
+		hdrs = (int) rsz;
+
+		// Read JXL size + data -> huffdata
+		uint8_t jle[4];
+		if ( !str_in->read( jle, 4 ) ) {
+			snprintf( errormessage, MSG_SIZE, "JPEG-LS: truncated JXL size" );
+			errorlevel = 2; return false;
+		}
+		uint32_t jsz = jle[0] | ((uint32_t)jle[1]<<8) | ((uint32_t)jle[2]<<16) | ((uint32_t)jle[3]<<24);
+		if ( huffdata ) free( huffdata );
+		huffdata = (unsigned char*) malloc( jsz );
+		if ( !huffdata ) {
+			snprintf( errormessage, MSG_SIZE, "JPEG-LS: OOM JXL (%u B)", jsz );
+			errorlevel = 2; return false;
+		}
+		if ( !str_in->read( huffdata, jsz ) ) {
+			snprintf( errormessage, MSG_SIZE, "JPEG-LS: truncated JXL data" );
+			errorlevel = 2; return false;
+		}
+		hufs = (int) jsz;
+
+		// JXL decode -> pixels
+		{
+			char jls_err[256];
+			uint32_t w, h; uint8_t bps, comps;
+			if ( !jpegls_decompress_jxl( huffdata, hufs,
+			                             jpegls_pixels, jpegls_pixels_sz,
+			                             w, h, bps, comps,
+			                             jls_err, sizeof(jls_err) ) ) {
+				snprintf( errormessage, MSG_SIZE, "JPEG-LS JXL decode: %s", jls_err );
+				errorlevel = 2; return false;
+			}
+		}
+
+		// Deserialize recipe -> template
+		{
+			char jls_err[256];
+			if ( !jpegls_deserialize_recipe( hdrdata, hdrs, jpegls_info,
+			                                 jpegls_template, jpegls_template_sz,
+			                                 jls_err, sizeof(jls_err) ) ) {
+				snprintf( errormessage, MSG_SIZE, "JPEG-LS recipe: %s", jls_err );
+				errorlevel = 2; return false;
+			}
+		}
+
+		return true;
+	}
+
 	if ( parallel_fmt ) {
 		// -sfth format: bounded header blob + parallel component streams
 		uint8_t hle[4] = {}; str_in->read( hle, 4 );
@@ -4871,7 +5976,14 @@ INTERN bool unpack_pjg( void )
 		}
 		std::vector<std::vector<uint8_t>> cbufs( cmpc );
 		for ( cmp = 0; cmp < cmpc; cmp++ ) {
-			cbufs[cmp].resize( csizes[cmp] ); str_in->read( cbufs[cmp].data(), csizes[cmp] );
+			{
+				unsigned int csiz_cap = pjg_max_output_size > 0 ? pjg_max_output_size : 64u * 1024 * 1024;
+				if ( csizes[cmp] > csiz_cap ) {
+					snprintf( errormessage, MSG_SIZE, "sfth component stream too large: %u bytes (limit %u)", csizes[cmp], csiz_cap );
+					errorlevel = 2; return false;
+				}
+			}
+						cbufs[cmp].resize( csizes[cmp] ); str_in->read( cbufs[cmp].data(), csizes[cmp] );
 		}
 		// v4.0 sfth pipeline: cross-comp reads colldata[0][bpos] during Cb/Cr
 		// decode. AC bands partition is disjoint (ac_high=7×7 inner, ac_low=
@@ -4908,6 +6020,7 @@ INTERN bool unpack_pjg( void )
 					if ( !pjg_decode_ac_low   ( &dec, cmp ) ) { fail(); return; }
 					f_y_dc .wait(); if ( any_err.load() ) return;
 					if ( !pjg_decode_dc       ( &dec, cmp ) ) { fail(); return; }
+					if ( dec.is_corrupt() ) { snprintf( errormessage, MSG_SIZE, "corrupt stream: decoder could not make progress" ); errorlevel = 2; fail(); return; }
 				} ) );
 			}
 
@@ -4931,6 +6044,9 @@ INTERN bool unpack_pjg( void )
 				y_ok = pjg_decode_dc( &ydec, 0 );
 				if ( !y_ok ) { cmp_errs[0] = errormessage; any_err.store(true); }
 			}
+			if ( ydec.is_corrupt() && !any_err.load() ) {
+				snprintf( errormessage, MSG_SIZE, "corrupt stream: decoder could not make progress" ); errorlevel = 2; cmp_errs[0] = errormessage; any_err.store( true );
+			}
 			p_y_dc.set_value();
 
 			for ( auto& f : futs ) f.get();
@@ -4950,6 +6066,7 @@ INTERN bool unpack_pjg( void )
 						pjg_decode_zstscan  ( &dec, cmp ) && pjg_decode_zdst_high( &dec, cmp ) &&
 						pjg_decode_ac_high  ( &dec, cmp ) && pjg_decode_zdst_low ( &dec, cmp ) &&
 						pjg_decode_ac_low   ( &dec, cmp ) && pjg_decode_dc       ( &dec, cmp );
+					if ( ok && dec.is_corrupt() ) { snprintf( errormessage, MSG_SIZE, "corrupt stream: decoder could not make progress" ); errorlevel = 2; ok = false; }
 					if ( !ok ) { cmp_errs[cmp] = errormessage; any_err.store(true); }
 				} ) );
 			}
@@ -4990,6 +6107,9 @@ INTERN bool unpack_pjg( void )
 			if ( !pjg_decode_zdst_low ( decoder, cmp ) ) { delete decoder; return false; }
 			if ( !pjg_decode_ac_low   ( decoder, cmp ) ) { delete decoder; return false; }
 			if ( !pjg_decode_dc       ( decoder, cmp ) ) { delete decoder; return false; }
+			if ( decoder->is_corrupt() ) {
+				snprintf( errormessage, MSG_SIZE, "corrupt stream: decoder could not make progress" ); errorlevel = 2; delete decoder; return false;
+			}
 		}
 		if ( !pjg_decode_bit( decoder, &cb ) ) { delete decoder; return false; }
 		if ( cb == 0 ) grbs = 0;
@@ -5273,18 +6393,29 @@ INTERN bool jpg_parse_jfif( unsigned char type, unsigned int len, unsigned char*
 		
 		case 0xC0: // SOF0 segment
 			// coding process: baseline DCT
-			
+
 		case 0xC1: // SOF1 segment
 			// coding process: extended sequential DCT
-		
+
 		case 0xC2: // SOF2 segment
 			// coding process: progressive DCT
-			
+
+		case 0xC9: // SOF9 segment
+			// coding process: arithmetic extended sequential DCT (v4.0f)
+
+		case 0xCA: // SOF10 segment
+			// coding process: arithmetic progressive DCT (v4.0f)
+
 			// set JPEG coding type
-			if ( type == 0xC2 )
+			if ( ( type == 0xC2 ) || ( type == 0xCA ) )
 				jpegtype = 2;
 			else
 				jpegtype = 1;
+			// v4.0f: re-derived here (not just in read_jpeg) so unpack_pjg's call
+			// to jpg_setup_imginfo (over the reconstructed hdrdata) also recovers
+			// it — hdrdata already round-trips the original SOF byte losslessly,
+			// so no separate .pjg sub-marker is needed for this.
+			if ( ( type == 0xC9 ) || ( type == 0xCA ) ) jpg_arith_coded = true;
 				
 			// need precision(1) + height(2) + width(2) + cmpc(1) = 6 bytes
 			if ( hpos + 6 > len ) {
@@ -5366,24 +6497,33 @@ INTERN bool jpg_parse_jfif( unsigned char type, unsigned int len, unsigned char*
 			errorlevel = 2;
 			return false;
 			
-		case 0xC9: // SOF9 segment
-			// coding process: arithmetic extended sequential DCT
-			snprintf( errormessage, MSG_SIZE, "sof9 marker found, image is coded arithm. sequential" );
-			errorlevel = 2;
-			return false;
-			
-		case 0xCA: // SOF10 segment
-			// coding process: arithmetic extended sequential DCT
-			snprintf( errormessage, MSG_SIZE, "sof10 marker found, image is coded arithm. progressive" );
-			errorlevel = 2;
-			return false;
-			
 		case 0xCB: // SOF11 segment
-			// coding process: arithmetic extended sequential DCT
+			// coding process: arithmetic lossless — out of scope, same as SOF3
 			snprintf( errormessage, MSG_SIZE, "sof11 marker found, image is coded arithm. lossless" );
 			errorlevel = 2;
 			return false;
-			
+
+		case 0xCC: { // DAC segment (arithmetic conditioning tables)
+			unsigned int p = hpos;
+			while ( p + 2 <= len ) {
+				int tc = LBITS( segment[ p ], 4 );
+				int tb = RBITS( segment[ p ], 4 );
+				if ( tb >= 4 ) {
+					snprintf( errormessage, MSG_SIZE, "invalid arithmetic table id %i in dac segment", tb );
+					errorlevel = 2;
+					return false;
+				}
+				if ( tc == 0 ) { // DC table: Cs = (U<<4)|L
+					arith_dc_L[ tb ] = RBITS( segment[ p + 1 ], 4 );
+					arith_dc_U[ tb ] = LBITS( segment[ p + 1 ], 4 );
+				} else { // AC table: Cs = Kx directly
+					arith_ac_K[ tb ] = segment[ p + 1 ];
+				}
+				p += 2;
+			}
+			return true;
+		}
+
 		case 0xCD: // SOF13 segment
 			// coding process: arithmetic differntial sequential DCT
 			snprintf( errormessage, MSG_SIZE, "sof13 marker found, image is coded arithm. diff. sequential" );
@@ -7699,6 +8839,8 @@ INTERN bool pjg_decode_generic( ArithmeticDecoder* dec, unsigned char** data, in
 	MemoryWriter* bwrt;
 	model_s* model;
 	int c;
+	size_t exhaust_bytes = 0; // output size at the first exhaustion point
+	bool   exhaust_seen  = false; // whether that point has been recorded yet
 	
 	
 	// start byte writer
@@ -7715,6 +8857,35 @@ INTERN bool pjg_decode_generic( ArithmeticDecoder* dec, unsigned char** data, in
 	model = INIT_MODEL_S( 256 + 1, 256, 1 );
 	while ( true ) {
 		c = decode_ari( dec, model );
+		// After input exhaustion, tolerate a few more bytes for zero-padding
+		// (legitimate streams need it), but reject sustained output (bombs).
+		// Record where the input ran out BEFORE measuring how far past it we
+		// have decoded. This used to live in the `else if` below, which is only
+		// reached when c == 256 — so on a stream that exhausts on an ordinary
+		// symbol, exhaust_bytes stayed 0 and post_exhaust_bytes became the
+		// TOTAL decoded, not the overshoot. Any field larger than the 64 KB
+		// tolerance then failed as if it were a bomb.
+		if ( dec->is_corrupt() ) {
+			delete( model );
+			delete bwrt;
+			snprintf( errormessage, MSG_SIZE, "corrupt stream: decoder could not make progress" ); errorlevel = 2;
+			return false;
+		}
+		if ( dec->is_exhausted() && !exhaust_seen ) {
+			exhaust_seen  = true;
+			exhaust_bytes = bwrt->num_bytes_written();
+		}
+		if ( dec->is_exhausted() && c != 256 ) {
+			size_t post_exhaust_bytes = bwrt->num_bytes_written() - exhaust_bytes;
+			if ( post_exhaust_bytes > 65536 ) {
+				delete( model );
+				delete bwrt;
+				snprintf( errormessage, MSG_SIZE,
+					"truncated or malicious stream: input exhausted, decoded %zu bytes past end", post_exhaust_bytes );
+				errorlevel = 2;
+				return false;
+			}
+		}
 		if ( c == 256 ) break;
 		if ( bwrt->num_bytes_written() >= (size_t) decode_limit ) {
 			delete( model );
@@ -9053,24 +10224,55 @@ INTERN bool list_pjg( void )
 {
 	long pjg_size = (long) str_in->get_size();
 
-	// read version from header: skip 2-byte magic, read hcode
+	// Walk the header with the DECODER's reader, not a private copy of it:
+	// whatever `x` would refuse, `list` refuses too, with the same message.
+	// A truncated .pjg used to be listed here as a valid file with an invented
+	// version number, because this function had its own walk that ignored
+	// every read() return.
 	str_in->rewind();
 	unsigned char magic[2];
-	str_in->read( magic, 2 );
-	unsigned char hcode = 0;
-	str_in->read_byte( &hcode );
-	// if hcode == 0x00 it's a custom-settings block — skip 8 bytes then read actual version
-	// if hcode == 0x01 it's an sfth parallel-format marker — skip it and read the version byte
-	bool is_sfth = false;
-	if ( hcode == 0x00 ) {
-		str_in->skip( 8 );
-		str_in->read_byte( &hcode );
-	} else if ( hcode == 0x01 ) {
-		is_sfth = true;
-		str_in->read_byte( &hcode );
+	if ( str_in->read( magic, 2 ) != 2 ||
+	     magic[0] != pjg_magic[0] || magic[1] != pjg_magic[1] ) {
+		snprintf( errormessage, MSG_SIZE, "not a PJG file (bad or truncated magic)" );
+		errorlevel = 2;
+		return false;
 	}
-	int ver_major = hcode / 10;
-	int ver_minor = hcode % 10;
+
+	pjg_header_info hdr;
+	if ( !pjg_read_header_codes( &hdr ) ) return false;
+
+	// JPEG-LS payloads are the one part of a .pjg whose length is declared in
+	// the file, so it is the one part `list` can check without decoding: the
+	// declared recipe and JXL sizes must fit in what is left. Everything else
+	// after the header is an arithmetic stream with no length to compare
+	// against, which is why the note below exists instead of a deeper check.
+	if ( hdr.jpegls ) {
+		long remaining = pjg_size - (long) str_in->num_bytes_read();
+		uint8_t le[4];
+		for ( int part = 0; part < 2; part++ ) {
+			if ( str_in->read( le, 4 ) != 4 ) {
+				snprintf( errormessage, MSG_SIZE, "JPEG-LS: truncated %s size",
+					( part == 0 ) ? "recipe" : "JXL" );
+				errorlevel = 2;
+				return false;
+			}
+			remaining -= 4;
+			uint32_t sz = le[0] | ((uint32_t)le[1]<<8) | ((uint32_t)le[2]<<16) | ((uint32_t)le[3]<<24);
+			if ( (long) sz > remaining ) {
+				snprintf( errormessage, MSG_SIZE,
+					"JPEG-LS: declared %s size %u B exceeds the %ld B left in the file",
+					( part == 0 ) ? "recipe" : "JXL", sz, remaining );
+				errorlevel = 2;
+				return false;
+			}
+			str_in->skip( (int) sz );
+			remaining -= (long) sz;
+		}
+	}
+
+	bool is_sfth = hdr.parallel_fmt;
+	int ver_major = hdr.version / 10;
+	int ver_minor = hdr.version % 10;
 
 	auto fmt_size = []( long bytes ) -> std::string {
 		char buf[32];
@@ -9088,6 +10290,11 @@ INTERN bool list_pjg( void )
 	else
 		fprintf( msgout, "  version : v%i.%i\n", ver_major, ver_minor );
 	fprintf( msgout, "  packed  : %s\n", fmt_size( pjg_size ).c_str() );
+	// Say what was checked. `list` reads the header (and, for JPEG-LS, the
+	// declared part sizes); it does not decode, so a file that lists cleanly
+	// can still fail to decompress. Reporting "ok" without this line is the
+	// lister answering a smaller question than the one the user is asking.
+	fprintf( msgout, "  checked : header only - run `x` or `-ver` to verify the payload\n" );
 
 	pjgfilesize = (int) pjg_size;
 	jpgfilesize  = 0;
