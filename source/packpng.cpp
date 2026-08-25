@@ -69,7 +69,7 @@
 
 /* ─── version ────────────────────────────────────────────────────────────── */
 
-static const char* subversion = "k";  // 2.0k — vendored packJPG updated v4.0e -> v5.0e: fixes a real DoS (a corrupted JNG's embedded JPEG stream could hang the arithmetic decoder forever, ~13-31%+ of single-bit-flip cases in fuzzing); raised pjglib_set_max_output_size from v5.0e's new 256MB default to ~4000MB so legitimate large JNGs aren't newly rejected, while keeping packJPG's absolute-size guard active (0 would disable it, leaving only the always-on blowup-ratio check)
+static const char* subversion = "l";  // 2.0l — vendored packJPG updated v5.0e -> v5.0f: fixes real out-of-bounds table reads in the DC/AC coefficient decoder (pjg_decode_dc/ac_high/ac_low), reachable via TCIJ (JNG) on a corrupted embedded JPEG stream; upstream measured 322->6 OOB reads, 270->0 segfaults over a fuzz grid
 static const char* author     = "Yade Bravo (YadeWira)";
 // 2.0 LTS — first long-term-support release. The wire format (magics
 // TCIP/TVCP/TMCP/TCIJ/TCIM/TNCP/TPCL and their layouts) is now FROZEN: every
