@@ -16,7 +16,7 @@ What the decoder does with bad input:
   with AddressSanitizer + UBSan, three seeds: 0 crashes, 0 sanitizer reports. Before that run, 7 of 300 such files
   aborted the process through a Rust panic inside preflate; the FFI shim now catches panics and returns an error.
 - The vendored packJPG (JNG backend) follows its security releases: v5.0e fixed a hang, v5.0f out-of-range table
-  reads, v5.0g a null-pointer write and more out-of-range reads on a corrupt embedded JPEG.
+  reads, v5.0g a null-pointer write and more out-of-range reads on a corrupt embedded JPEG, v5.0h an out-of-range read in the JPEG-LS path.
 
 ## What it does not do
 
