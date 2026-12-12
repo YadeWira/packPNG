@@ -9,6 +9,7 @@
 | `source/vendor/kanzi-cpp` | kanzi entropy/transform library (TVCP, TMCP) |
 | `source/vendor/preflate-rs` | preflate static libraries, FFI shim and the patch they are built from |
 | `source/vendor/packJPG` | packJPG v5.0h sources, for the JNG backend |
+| `source/vendor/zstd-linux` | zstd 1.6.0 static library and headers for the Linux build (the Windows ones are in `mingw-deps*`) |
 | `source/vendor/fast-lzma2`, `source/vendor/mingw-deps*` | LZMA2 and the mingw static dependencies |
 | `source/vendor/win7compat` | link-time shim so the Rust runtime starts on Windows 7 |
 | `source/bench/` | benchmark scripts and sample sets |

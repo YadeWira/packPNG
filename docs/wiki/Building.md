@@ -13,7 +13,7 @@ make lib / lib-win / lib-win-x86   # libpackPNG
 
 Toolchain: g++ with C++17; mingw-w64 with the **posix** thread model for Windows; a Rust toolchain only to rebuild
 the preflate libraries. The dependencies are vendored under `source/vendor/` (kanzi, preflate-rs, packJPG,
-fast-lzma2, mingw-deps, win7compat). The vendored `.a` files are built locally and not committed; the preflate
+fast-lzma2, mingw-deps, zstd-linux, win7compat). zstd is v1.6.0 for all three targets. The vendored `.a` files are built locally and not committed; the preflate
 libraries are rebuilt from upstream tag v0.7.6 plus `source/vendor/preflate-rs/patches/preflate-rs-v0.7.6-packpng.patch`
 (see `source/vendor/preflate-rs/BUILD.md`) with `make preflate-libs PREFLATE_SRC=<checkout>`.
 

@@ -1,7 +1,9 @@
 CXX       ?= g++
+ZSTD_LIN   ?= vendor/zstd-linux
 CXXFLAGS   = -std=c++17 -O3 -Wall -Wextra \
              -funroll-loops -fomit-frame-pointer \
-             -march=native
+             -march=native \
+             -I$(ZSTD_LIN)/include -L$(ZSTD_LIN)/lib
 LIBS       = -lz -llzma
 LIBS_LDF   = -lz -llzma -ldeflate
 LIBS_ZSTD  = -lz -llzma -lzstd

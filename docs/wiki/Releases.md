@@ -4,7 +4,7 @@ Newest first. "Format" says whether the `.ppg` bytes changed; none of the 2.0x r
 
 | Version | Date | What | Format |
 |---|---|---|---|
-| 2.0m | unreleased | vendored packJPG v5.0h (null-pointer write and out-of-range reads on a corrupt embedded JPEG, truncated `.pjg` rejected); preflate FFI no longer aborts on a corrupt `.ppg`; CLI: `--version`, `stats`, `-vp`, `-maxout`, `ERROR:` prefix, common summary line | same |
+| 2.0m | unreleased | vendored zstd 1.5.7 to 1.6.0 (Linux build no longer uses the distro libzstd; output identical); vendored packJPG v5.0h (null-pointer write and out-of-range reads on a corrupt embedded JPEG, truncated `.pjg` rejected); preflate FFI no longer aborts on a corrupt `.ppg`; CLI: `--version`, `stats`, `-vp`, `-maxout`, `ERROR:` prefix, common summary line | same |
 | 2.0l | 2026-08-25 | packJPG v5.0e to v5.0f: out-of-range table reads in the DC/AC decoder | same |
 | 2.0k | 2026-08-22 | packJPG v4.0e to v5.0e: a hang in the JNG backend | same |
 | 2.0j | 2026-08-18 | `l`: validate TVCP pixel-stream/IDAT sections too | same |
