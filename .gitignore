@@ -38,3 +38,5 @@ source/TNCP/target/
 # Local connection notes / credentials (VM SSH). MUST never be committed.
 CONEXION-IA.md
 CONEXION-IA-W7.md
+credenciales.md
+handoff.md
