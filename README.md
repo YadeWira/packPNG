@@ -202,6 +202,13 @@ General:
   -sfth        parallel brute-force within each file
   -od<path>    write output to directory or .ppg file (.tcip / .ppgs also accepted)
   -module      machine-friendly output
+  -vp          force the progress bar (also with a single file)
+  -maxout<MB>  cap on the size of a decoded packJPG stream (JNG), 1..4000
+  --no-color   no ANSI colors
+  --version    print the version and exit
+
+Subcommands: a | x | mix | list (alias l) | stats (info of a PNG/JNG/MNG, no compression)
+Exit codes: 0 ok, 1 at least one file failed, 2 usage error.
   -p           proceed past non-fatal warnings (e.g. a chunk with a bad CRC —
                the original bytes are stored/replayed verbatim either way, so
                this never risks byte-exactness, it's a purely defensive gate)

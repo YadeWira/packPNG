@@ -34,6 +34,8 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
+#include <fstream>
+#include <iterator>
 
 #include <zlib.h>
 #include <lzma.h>
@@ -69,7 +71,7 @@
 
 /* ─── version ────────────────────────────────────────────────────────────── */
 
-static const char* subversion = "l";  // 2.0l — vendored packJPG updated v5.0e -> v5.0f: fixes real out-of-bounds table reads in the DC/AC coefficient decoder (pjg_decode_dc/ac_high/ac_low), reachable via TCIJ (JNG) on a corrupted embedded JPEG stream; upstream measured 322->6 OOB reads, 270->0 segfaults over a fuzz grid
+static const char* subversion = "m";  // 2.0l — vendored packJPG updated v5.0e -> v5.0f: fixes real out-of-bounds table reads in the DC/AC coefficient decoder (pjg_decode_dc/ac_high/ac_low), reachable via TCIJ (JNG) on a corrupted embedded JPEG stream; upstream measured 322->6 OOB reads, 270->0 segfaults over a fuzz grid
 static const char* author     = "Yade Bravo (YadeWira)";
 // 2.0 LTS — first long-term-support release. The wire format (magics
 // TCIP/TVCP/TMCP/TCIJ/TCIM/TNCP/TPCL and their layouts) is now FROZEN: every
@@ -245,6 +247,7 @@ static std::vector<CollectedFile> filelist;
 
 static std::atomic<int>    g_processed{0};
 static std::atomic<int>    g_errors{0};
+static std::atomic<int>    g_warnings{0};   // non-fatal warnings (e.g. CRC mismatch under -p)
 static std::atomic<double> g_acc_in{0.0};
 static std::atomic<double> g_acc_out{0.0};
 
@@ -255,6 +258,7 @@ static std::atomic<int> g_files_done{0};
 static std::atomic<int> g_spinner_idx{0};
 static int  g_total_files = 0;
 static bool g_show_bar    = false;
+static bool g_force_bar   = false;   // -vp
 
 // Forward declarations — implementations after process_file
 static void clear_bar();
@@ -559,6 +563,7 @@ static bool parse_png(const std::vector<uint8_t>& buf, PngInfo& info) {
             // reconstruction; it's just a signal the input may be non-conformant.
             // Refuse by default (safety); -p (err_tol>=2) proceeds anyway.
             if (err_tol >= 2) {
+                g_warnings++;
                 if (verbosity >= 1) {
                     std::lock_guard<std::mutex> lk(g_print_mutex);
                     fprintf(stderr, "%swarning%s CRC mismatch %.4s (proceeding, -p)\n", col(YL), col(R), c.type);
@@ -4442,7 +4447,7 @@ static bool decompress_tovycip_archive(
                 // (Corrupted .tcip can claim a non-existent stream or offsets past EOF.)
                 if (e.stream_idx >= (uint8_t)stream_buf.size()) {
                     std::lock_guard<std::mutex> lk(g_print_mutex);
-                    fprintf(stderr, "%sERROR%s %s: stream_idx=%u out of range (have %zu streams)\n",
+                    fprintf(stderr, "%sERROR:%s %s: stream_idx=%u out of range (have %zu streams)\n",
                             col(RD), col(R), e.name.c_str(),
                             (unsigned)e.stream_idx, stream_buf.size());
                     errors++;
@@ -4451,7 +4456,7 @@ static bool decompress_tovycip_archive(
                 const std::vector<uint8_t>& sb = stream_buf[e.stream_idx];
                 if (e.px_sz > sb.size() || e.px_off > sb.size() - e.px_sz) {
                     std::lock_guard<std::mutex> lk(g_print_mutex);
-                    fprintf(stderr, "%sERROR%s %s: px_off=%llu+px_sz=%llu exceeds stream %u size %zu\n",
+                    fprintf(stderr, "%sERROR:%s %s: px_off=%llu+px_sz=%llu exceeds stream %u size %zu\n",
                             col(RD), col(R), e.name.c_str(),
                             (unsigned long long)e.px_off,
                             (unsigned long long)e.px_sz,
@@ -4461,7 +4466,7 @@ static bool decompress_tovycip_archive(
                 }
                 if (e.idat_sz > big_idat.size() || e.idat_off > big_idat.size() - e.idat_sz) {
                     std::lock_guard<std::mutex> lk(g_print_mutex);
-                    fprintf(stderr, "%sERROR%s %s: idat_off=%llu+idat_sz=%llu exceeds idat size %zu\n",
+                    fprintf(stderr, "%sERROR:%s %s: idat_off=%llu+idat_sz=%llu exceeds idat size %zu\n",
                             col(RD), col(R), e.name.c_str(),
                             (unsigned long long)e.idat_off,
                             (unsigned long long)e.idat_sz,
@@ -4475,7 +4480,7 @@ static bool decompress_tovycip_archive(
                 if (!reconstruct_png_from_streams(e.meta, px_data, e.px_sz,
                                                   idat_data, e.idat_sz, png_out)) {
                     std::lock_guard<std::mutex> lk(g_print_mutex);
-                    fprintf(stderr, "%sERROR%s %s: %s\n", col(RD), col(R), e.name.c_str(), errormessage);
+                    fprintf(stderr, "%sERROR:%s %s: %s\n", col(RD), col(R), e.name.c_str(), errormessage);
                     errors++;
                     continue;
                 }
@@ -4490,7 +4495,7 @@ static bool decompress_tovycip_archive(
                 }
                 if (!write_file(outpath, png_out)) {
                     std::lock_guard<std::mutex> lk(g_print_mutex);
-                    fprintf(stderr, "%sERROR%s write %s\n", col(RD), col(R), outpath.c_str());
+                    fprintf(stderr, "%sERROR:%s write %s\n", col(RD), col(R), outpath.c_str());
                     errors++;
                 }
             }
@@ -4513,7 +4518,7 @@ static void process_file(const std::string& inpath, const std::string& src_root 
         // Distinguish: doesn't exist vs exists-but-not-recognized
         std::error_code ec;
         if (!fs::exists(inpath, ec)) {
-            fprintf(stderr, "%sERROR%s %s: file not found\n",
+            fprintf(stderr, "%sERROR:%s %s: file not found\n",
                     col(RD), col(R), inpath.c_str());
         } else {
             fprintf(stderr, "%sskip%s %s: not a recognized PNG / .ppg "
@@ -4570,7 +4575,7 @@ static void process_file(const std::string& inpath, const std::string& src_root 
         if (!ok) {
             std::lock_guard<std::mutex> lk(g_print_mutex);
             clear_bar();
-            fprintf(stderr, "%sERROR%s %s: %s\n",
+            fprintf(stderr, "%sERROR:%s %s: %s\n",
                     col(RD), col(R), inpath.c_str(), errormessage);
             g_errors++;
         } else {
@@ -4606,7 +4611,7 @@ static void process_file(const std::string& inpath, const std::string& src_root 
     if (!overwrite && fs::exists(outpath)) {
         std::lock_guard<std::mutex> lk(g_print_mutex);
         clear_bar();
-        fprintf(stderr, "%sERROR%s %s: output exists\n", col(RD), col(R), inpath.c_str());
+        fprintf(stderr, "%sERROR:%s %s: output exists\n", col(RD), col(R), inpath.c_str());
         g_errors++;
         tick_bar();
         return;
@@ -4617,7 +4622,7 @@ static void process_file(const std::string& inpath, const std::string& src_root 
     if (in.empty()) {
         std::lock_guard<std::mutex> lk(g_print_mutex);
         clear_bar();
-        fprintf(stderr, "%sERROR%s %s: cannot read\n", col(RD), col(R), inpath.c_str());
+        fprintf(stderr, "%sERROR:%s %s: cannot read\n", col(RD), col(R), inpath.c_str());
         g_errors++;
         tick_bar();
         return;
@@ -4628,7 +4633,7 @@ static void process_file(const std::string& inpath, const std::string& src_root 
     if (!ok) {
         std::lock_guard<std::mutex> lk(g_print_mutex);
         clear_bar();
-        fprintf(stderr, "%sERROR%s %s: %s\n", col(RD), col(R), inpath.c_str(), errormessage);
+        fprintf(stderr, "%sERROR:%s %s: %s\n", col(RD), col(R), inpath.c_str(), errormessage);
         g_errors++;
         tick_bar();
         return;
@@ -4646,7 +4651,7 @@ static void process_file(const std::string& inpath, const std::string& src_root 
             if (!vok || !match) {
                 std::lock_guard<std::mutex> lk(g_print_mutex);
                 clear_bar();
-                fprintf(stderr, "%sERROR%s %s: round-trip mismatch\n", col(RD), col(R), inpath.c_str());
+                fprintf(stderr, "%sERROR:%s %s: round-trip mismatch\n", col(RD), col(R), inpath.c_str());
                 g_errors++;
                 tick_bar();
                 return;
@@ -4656,7 +4661,7 @@ static void process_file(const std::string& inpath, const std::string& src_root 
             if (!vok || rt != out) {
                 std::lock_guard<std::mutex> lk(g_print_mutex);
                 clear_bar();
-                fprintf(stderr, "%sERROR%s %s: round-trip mismatch\n", col(RD), col(R), inpath.c_str());
+                fprintf(stderr, "%sERROR:%s %s: round-trip mismatch\n", col(RD), col(R), inpath.c_str());
                 g_errors++;
                 tick_bar();
                 return;
@@ -4667,7 +4672,7 @@ static void process_file(const std::string& inpath, const std::string& src_root 
     if (!dry_run && !write_file(outpath, out)) {
         std::lock_guard<std::mutex> lk(g_print_mutex);
         clear_bar();
-        fprintf(stderr, "%sERROR%s %s: cannot write output\n", col(RD), col(R), inpath.c_str());
+        fprintf(stderr, "%sERROR:%s %s: cannot write output\n", col(RD), col(R), inpath.c_str());
         g_errors++;
         tick_bar();
         return;
@@ -5073,6 +5078,42 @@ static void list_ppg(const std::string& path) {
     fprintf(stdout, "  unknown PPG version %u\n", version);
 }
 
+/* ─── stats: info of a PNG/JNG/MNG without compressing ───────────────────── */
+static bool stats_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { fprintf(stderr, "ERROR: %s: cannot read\n", path.c_str()); return false; }
+    std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    static const uint8_t sp[8] = {0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A};
+    static const uint8_t sj[8] = {0x8B,'J','N','G',0x0D,0x0A,0x1A,0x0A};
+    static const uint8_t sm[8] = {0x8A,'M','N','G',0x0D,0x0A,0x1A,0x0A};
+    const char* kind = nullptr;
+    if (b.size() >= 8) {
+        if (!memcmp(b.data(), sp, 8)) kind = "PNG";
+        else if (!memcmp(b.data(), sj, 8)) kind = "JNG";
+        else if (!memcmp(b.data(), sm, 8)) kind = "MNG";
+    }
+    if (!kind) { fprintf(stderr, "ERROR: %s: not a PNG/JNG/MNG (bad magic)\n", path.c_str()); return false; }
+    size_t pos = 8; unsigned nchunks = 0; uint64_t idat = 0, ancillary = 0;
+    uint32_t w = 0, h = 0; int depth = 0, ctype = -1, interlace = -1; bool ended = false;
+    while (pos + 12 <= b.size()) {
+        uint32_t len = rd_be32(b.data() + pos);
+        if ((uint64_t)len + 12 > b.size() - pos) break;
+        const uint8_t* t = b.data() + pos + 4;
+        const uint8_t* d = b.data() + pos + 8;
+        if (!memcmp(t, "IHDR", 4) && len >= 13) { w = rd_be32(d); h = rd_be32(d + 4); depth = d[8]; ctype = d[9]; interlace = d[12]; }
+        else if (!memcmp(t, "JHDR", 4) && len >= 16) { w = rd_be32(d); h = rd_be32(d + 4); ctype = d[8]; depth = d[9]; }
+        else if (!memcmp(t, "IDAT", 4) || !memcmp(t, "JDAT", 4) || !memcmp(t, "JDAA", 4)) idat += len;
+        else if (!(t[0] & 0x20)) { /* critical, not data */ }
+        else ancillary += len;
+        nchunks++; pos += 12 + (size_t)len;
+        if (!memcmp(t, "IEND", 4) || !memcmp(t, "MEND", 4)) { ended = true; break; }
+    }
+    fprintf(stdout, "%s: %s  %llu B  %ux%u  depth=%d  type=%d  interlace=%d  chunks=%u  data=%llu B  ancillary=%llu B%s\n",
+            path.c_str(), kind, (unsigned long long)b.size(), w, h, depth, ctype, interlace, nchunks,
+            (unsigned long long)idat, (unsigned long long)ancillary, ended ? "" : "  (truncated: no end chunk)");
+    return ended;
+}
+
 /* ─── show help ──────────────────────────────────────────────────────────── */
 
 static void show_help() {
@@ -5080,8 +5121,10 @@ static void show_help() {
         "\n%spackPNG%s v%d.%d%s  •  by %s\n"
         "Lossless, byte-exact recompressor for the PNG family: PNG / APNG / JNG / MNG.\n"
         "Undoes the deflate exactly (preflate), then re-stores the image with WebP-lossless.\n\n"
-        "Usage: packPNG [a|x|mix|l] [flags] file(s)\n\n"
-        "  a   compress      x   decompress      mix  both (default)      l   inspect .ppg\n\n"
+        "Usage: packPNG [a|x|mix|list|stats] [flags] file(s)\n"
+        "       packPNG --version\n\n"
+        "  a   compress      x   decompress      mix  both (default)\n"
+        "  list (or l)  inspect a .ppg without extracting      stats  info of a PNG/JNG/MNG without compressing\n\n"
         "Common flags:\n"
         "  -od<path>    write outputs into <path>\n"
         "  -r           recurse into subdirectories\n"
@@ -5090,6 +5133,8 @@ static void show_help() {
         "  -th<N>       worker threads (0 = auto)\n"
         "  -np          no pause on exit       -v<n>  verbose (0/1/2)   -dry   no output\n"
         "  -p           proceed past non-fatal warnings (e.g. a chunk with a bad CRC)\n"
+        "  -fs          keep the folder structure under -od      -vp  progress bar      -module  machine output (OK/ERROR + time)\n"
+        "  -maxout<MB>  cap on the size of a decoded packJPG stream (JNG)      --no-color  no colors\n"
         "  -d           strip tEXt/zTXt/iTXt/tIME (opt-in — output is no longer byte-exact)\n\n"
         "Backend (PNG/APNG; JNG and MNG are handled automatically by format):\n"
         "  (default)      best ratio + fast decode   (preflate + WebP-lossless)\n"
@@ -5099,7 +5144,7 @@ static void show_help() {
         "  -tncp          experimental context-mixing coder  (needs a `make tncp` build)\n\n"
         "Output keeps the original byte-for-byte (unless -d): `x` reconstructs the exact\n"
         "input file. Advanced/legacy flags (-m -kanzi -fl2 -perfile -ldf -kpng -sfth\n"
-        "-deep -nofsep -fs) are documented in README.md.\n\n"
+        "-deep -nofsep) are documented in README.md.\n\n"
         "Examples:\n"
         "  packPNG a image.png              compress one PNG\n"
         "  packPNG a -r -od out/ src/       recurse, write all outputs into out/\n"
@@ -5343,9 +5388,13 @@ int main(int argc, char** argv)
         if (a1 == "-h" || a1 == "--help" || a1 == "help" || a1 == "-help") {
             show_help(); return wait_and_return(0);
         }
+        if (a1 == "--version" || a1 == "-version") {
+            fprintf(stdout, "packPNG v%d.%d%s\n", ver_major, ver_minor, subversion);
+            return 0;
+        }
     }
 
-    bool list_mode = false;
+    bool list_mode = false, stats_mode = false;
     int ai = 1;
     {
         std::string s = argv[1];
@@ -5353,6 +5402,7 @@ int main(int argc, char** argv)
         else if (s == "x")              { decompress_only = true; ai++; }
         else if (s == "mix")            { ai++; }
         else if (s == "l" || s == "list"){ list_mode = true; ai++; }
+        else if (s == "stats")          { stats_mode = true; ai++; }
     }
 
     for (; ai < argc; ai++) {
@@ -5398,6 +5448,17 @@ int main(int argc, char** argv)
         else if (arg == "-tpcl")        { g_preflate = true; g_tpcl = true; }            // precomp-style preflate+LZMA
         else if (arg == "-fastdec")   g_nofsep_above = 4 * 1024 * 1024;  // skip filter_sep on files >= 4MB pixels
         else if (arg == "--no-color") no_color     = true;
+        else if (arg == "-vp")        g_force_bar  = true;
+        else if (arg.rfind("-maxout", 0) == 0 && arg.size() > 7) {
+            long mb = atol(arg.c_str() + 7);
+            if (mb < 1 || mb > 4000) {
+                fprintf(stderr, "invalid -maxout<MB>: expected 1..4000, got '%s'\n", arg.c_str() + 7);
+                return wait_and_return(2);
+            }
+#ifdef USE_PACKJPG
+            pjglib_set_max_output_size((unsigned int)mb * 1024u * 1024u);
+#endif
+        }
         else if (arg == "-module")  { module_mode = true; wait_exit = false; }
         else if (arg.size() > 4 && arg.substr(0,4) == "-zl=") {
             int v = atoi(arg.c_str() + 4);
@@ -5507,6 +5568,13 @@ int main(int argc, char** argv)
         fflush(stdout);
     }
 
+    if (stats_mode) {
+        int bad = 0;
+        for (auto& f : filelist) if (!stats_file(f.path)) bad++;
+        fprintf(stdout, "%d file(s)  %d ok  %d error(s)  0 warning(s)\n", (int)filelist.size(), (int)filelist.size() - bad, bad);
+        return wait_and_return(bad ? 1 : 0);
+    }
+
     if (list_mode) {
         for (auto& f : filelist) list_ppg(f.path);
         return wait_and_return(0);
@@ -5515,7 +5583,7 @@ int main(int argc, char** argv)
     auto t0 = std::chrono::steady_clock::now();
 
     g_total_files = (int)filelist.size();
-    g_show_bar    = !module_mode && g_total_files > 1;
+    g_show_bar    = !module_mode && (g_total_files > 1 || g_force_bar);
 
     // v1.7 default: tovyCIP algorithm (kanzi RLT+BWT+SRT+ZRLT/FPAQ +
     // zstd-19-long for IDAT-passthrough), applied PER-FILE. Each input PNG
@@ -5613,7 +5681,7 @@ int main(int argc, char** argv)
             }
         }
         if (paths.empty()) {
-            fprintf(stderr, "%sERROR%s no PNG/JNG files to compress\n",
+            fprintf(stderr, "%sERROR:%s no PNG/JNG files to compress\n",
                     col(RD), col(R));
             return wait_and_return(1);
         }
@@ -5701,7 +5769,7 @@ int main(int argc, char** argv)
             if (!enc_ok) {
                 std::lock_guard<std::mutex> lk(g_print_mutex);
                 clear_bar();
-                fprintf(stderr, "%sERROR%s %s: %s\n",
+                fprintf(stderr, "%sERROR:%s %s: %s\n",
                         col(RD), col(R), path.c_str(), errormessage);
                 errors++;
                 tick_bar();
@@ -5769,7 +5837,7 @@ int main(int argc, char** argv)
                 if (!vok || !match) {
                     std::lock_guard<std::mutex> lk(g_print_mutex);
                     clear_bar();
-                    fprintf(stderr, "%sERROR%s %s: round-trip mismatch\n",
+                    fprintf(stderr, "%sERROR:%s %s: round-trip mismatch\n",
                             col(RD), col(R), path.c_str());
                     errors++;
                     tick_bar();
@@ -5782,7 +5850,7 @@ int main(int argc, char** argv)
                 if (!write_file(outpath, archive_bytes)) {
                     std::lock_guard<std::mutex> lk(g_print_mutex);
                     clear_bar();
-                    fprintf(stderr, "%sERROR%s %s: cannot write output\n",
+                    fprintf(stderr, "%sERROR:%s %s: cannot write output\n",
                             col(RD), col(R), path.c_str());
                     errors++;
                     tick_bar();
@@ -5820,6 +5888,7 @@ int main(int argc, char** argv)
             auto t1 = std::chrono::steady_clock::now();
             double dt = std::chrono::duration<double>(t1 - t0).count();
             fprintf(stdout, "%d file(s)  %.2f%%  %.2fs\n", ok_count, ratio, dt);
+            fprintf(stdout, "%d file(s)  %d ok  %d error(s)  %d warning(s)\n", (int)paths.size(), ok_count, errors.load(), g_warnings.load());
         }
         return wait_and_return(errors.load() > 0 ? 1 : 0);
     }
@@ -5912,10 +5981,10 @@ int main(int argc, char** argv)
         }
         if (!skip_missing.empty()) {
             if (skip_missing.size() == 1) {
-                fprintf(stderr, "%sERROR%s missing file: %s\n",
+                fprintf(stderr, "%sERROR:%s missing file: %s\n",
                         col(RD), col(R), skip_missing[0].c_str());
             } else {
-                fprintf(stderr, "%sERROR%s %zu missing file(s)\n",
+                fprintf(stderr, "%sERROR:%s %zu missing file(s)\n",
                         col(RD), col(R), skip_missing.size());
                 if (verbosity >= 1) {
                     for (auto& p : skip_missing)
@@ -5983,7 +6052,7 @@ int main(int argc, char** argv)
             double ratio = ai_d > 0 ? 100.0 * ao_d / ai_d : 0.0;
             fprintf(stdout, "\n%i file(s)  %.2f%%  %.2fs\n", proc, ratio, elapsed);
         }
-        if (errs > 0) fprintf(stdout, "%s%i error(s)%s\n", col(RD), errs, col(R));
+        fprintf(stdout, "%d file(s)  %d ok  %d error(s)  %d warning(s)\n", proc + errs, proc, errs, g_warnings.load());
     }
 
     return wait_and_return(errs ? 1 : 0);
