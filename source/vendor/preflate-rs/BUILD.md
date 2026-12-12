@@ -41,3 +41,19 @@ the final binary stays 100% autonomous):
 Verified: fully static on both platforms (`ldd` → "not a dynamic executable";
 Windows imports only OS DLLs), byte-exact round-trip, deterministic across
 platforms (a Linux-made TCPF decodes byte-identical on Windows).
+
+## Exact source of the vendored libs (reconstructed 2026-12-12)
+
+`patches/preflate-rs-v0.7.6-packpng.patch`, applied on the upstream tag **v0.7.6**
+(`git clone --branch v0.7.6 https://github.com/microsoft/preflate-rs`), reproduces the vendored
+`libpreflate_rs_0_7.a` exactly: 119/119 byte-identical `.ppg` on a 120-PNG corpus sample, same
+size and speed. It contains:
+
+- `container`: `preflate_whole_into_container_lvl` (explicit zstd level) and the WebP-lossless
+  encoder at **quality 100, method 5** (upstream uses 75 / 4).
+- `dll`: `pub mod ffi_oneshot;` and `crate-type = ["staticlib", "cdylib"]`.
+- `dll/src/ffi_oneshot.rs`: the four `pf_*` entry points are wrapped in `catch_unwind`
+  and return -3 on a panic. Before, a corrupt `.ppg` made preflate panic
+  (`hash_chain_holder.rs:543`) and the whole process died with SIGABRT.
+
+Apply with `git apply` from the preflate-rs root, then `make preflate-libs PREFLATE_SRC=...`.

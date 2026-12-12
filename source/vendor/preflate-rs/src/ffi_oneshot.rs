@@ -25,8 +25,7 @@ fn vec_to_c(v: Vec<u8>, out: *mut *mut u8, out_len: *mut usize) {
 
 /// Compress a buffer (that contains deflate/zlib streams) into a preflate
 /// container. Returns 0 on success. *out is malloc-style owned by the caller.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pf_container_compress(
+unsafe fn pf_container_compress_inner(
     input: *const u8,
     input_len: usize,
     max_chain: u32,
@@ -55,8 +54,7 @@ pub unsafe extern "C" fn pf_container_compress(
 }
 
 /// Recreate the original bytes from a preflate container. Returns 0 on success.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pf_container_recreate(
+unsafe fn pf_container_recreate_inner(
     input: *const u8,
     input_len: usize,
     out: *mut *mut u8,
@@ -79,8 +77,7 @@ pub unsafe extern "C" fn pf_container_recreate(
 /// Low-level: split a RAW deflate stream into (plain_text, corrections) so the
 /// caller can compress the plain text with its own backend (e.g. kanzi). Both
 /// output buffers are owned by the caller (free each with pf_free). Returns 0 ok.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pf_deflate_split(
+unsafe fn pf_deflate_split_inner(
     input: *const u8,
     input_len: usize,
     max_chain: u32,
@@ -110,8 +107,7 @@ pub unsafe extern "C" fn pf_deflate_split(
 
 /// Low-level inverse: recreate the byte-exact raw deflate stream from
 /// (plain_text, corrections). *out owned by caller (pf_free). Returns 0 ok.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pf_deflate_recreate(
+unsafe fn pf_deflate_recreate_inner(
     plain: *const u8,
     plain_len: usize,
     corr: *const u8,
@@ -142,4 +138,57 @@ pub unsafe extern "C" fn pf_free(ptr: *mut u8, len: usize) {
             drop(Vec::from_raw_parts(ptr, len, len));
         }
     }
+}
+
+// A Rust panic must never cross the C ABI: on a corrupt input the preflate
+// internals can hit an assert (e.g. hash_chain_holder.rs:543), and without a
+// catch here the unwind has nowhere to go and the whole process aborts
+// (SIGABRT, "failed to initiate panic"). Every entry point below turns a
+// panic into an error code (-3) the C++ side already treats as "reject".
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pf_container_compress(
+    input: *const u8,
+    input_len: usize,
+    max_chain: u32,
+    zstd_level: i32,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { pf_container_compress_inner(input, input_len, max_chain, zstd_level, out, out_len) })).unwrap_or(-3)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pf_container_recreate(
+    input: *const u8,
+    input_len: usize,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { pf_container_recreate_inner(input, input_len, out, out_len) })).unwrap_or(-3)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pf_deflate_split(
+    input: *const u8,
+    input_len: usize,
+    max_chain: u32,
+    plain_out: *mut *mut u8,
+    plain_len: *mut usize,
+    corr_out: *mut *mut u8,
+    corr_len: *mut usize,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { pf_deflate_split_inner(input, input_len, max_chain, plain_out, plain_len, corr_out, corr_len) })).unwrap_or(-3)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pf_deflate_recreate(
+    plain: *const u8,
+    plain_len: usize,
+    corr: *const u8,
+    corr_len: usize,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { pf_deflate_recreate_inner(plain, plain_len, corr, corr_len, out, out_len) })).unwrap_or(-3)
 }
