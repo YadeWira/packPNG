@@ -71,7 +71,7 @@
 
 /* ─── version ────────────────────────────────────────────────────────────── */
 
-static const char* subversion = "m";  // 2.0m — vendored packJPG v5.0h; preflate FFI catches panics (corrupt .ppg no longer aborts); CLI aligned with OLD-PACK (--version, stats, -vp, -maxout, ERROR:, summary line). Previous: 2.0l = packJPG v5.0f
+static const char* subversion = "n";  // 2.0n — vendored packJPG 5.0j security fixes (progressive arithmetic scan Ss=0/Se>0 stack overflow; DC category > 16 shift). Previous: 2.0m — vendored packJPG v5.0h; preflate FFI catches panics (corrupt .ppg no longer aborts); CLI aligned with OLD-PACK (--version, stats, -vp, -maxout, ERROR:, summary line). Previous: 2.0l = packJPG v5.0f
 static const char* author     = "Yade Bravo (YadeWira)";
 // 2.0 LTS — first long-term-support release. The wire format (magics
 // TCIP/TVCP/TMCP/TCIJ/TCIM/TNCP/TPCL and their layouts) is now FROZEN: every
