@@ -4,7 +4,7 @@ Newest first. "Format" says whether the `.ppg` bytes changed; none of the 2.0x r
 
 | Version | Date | What | Format |
 |---|---|---|---|
-| 2.0n | unreleased | vendored packJPG v5.0j: out-of-range accesses on crafted input in the JNG path (a progressive arithmetic-coded scan with Ss=0 and Se>0 overflowed the stack when decoding; a damaged Huffman table gave a DC category above 16) | same |
+| 2.0n | 2026-12-16 | vendored packJPG v5.0j: out-of-range accesses on crafted input in the JNG path (a progressive arithmetic-coded scan with Ss=0 and Se>0 overflowed the stack when decoding; a damaged Huffman table gave a DC category above 16) | same |
 | 2.0m | 2026-12-12 | vendored zstd 1.5.7 to 1.6.0 (Linux build no longer uses the distro libzstd; output identical); vendored packJPG v5.0h (null-pointer write and out-of-range reads on a corrupt embedded JPEG, truncated `.pjg` rejected); preflate FFI no longer aborts on a corrupt `.ppg`; CLI: `--version`, `stats`, `-vp`, `-maxout`, `ERROR:` prefix, common summary line | same |
 | 2.0l | 2026-08-25 | packJPG v5.0e to v5.0f: out-of-range table reads in the DC/AC decoder | same |
 | 2.0k | 2026-08-22 | packJPG v4.0e to v5.0e: a hang in the JNG backend | same |
